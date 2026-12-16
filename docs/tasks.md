@@ -3,14 +3,14 @@
 Execute strictly in slice order. Do NOT start Slice N+1 until Slice N passes its verification gate.
 
 ## Slice 1: Infrastructure, Compliance Guardrails & Deterministic Tools
-- [ ] **T1.1 — Dependencies & Docker Postgres (`requirements.txt`, `docker-compose.yml`, `db/init.sql`)**
+- [x] **T1.1 — Dependencies & Docker Postgres (`requirements.txt`, `docker-compose.yml`, `db/init.sql`)**
   - Implement per `docs/plan.md` §2.
   - Verify: `docker compose up -d` and confirm `customers` table contains 3 seeded rows (`Rohan Kulkarni`, `Priya Nair`, `Amitabh Deshmukh`).
-- [ ] **T1.2 — PII Redactor & Policy Guard (`compliance/pii_redactor.py`, `compliance/policy_guard.py`)**
+- [x] **T1.2 — PII Redactor & Policy Guard (`compliance/pii_redactor.py`, `compliance/policy_guard.py`)**
   - Implement `redact_pii()` and `evaluate_compliance()` per `docs/plan.md` §4.1–4.2.
   - Write unit tests in `tests/test_pii_redactor.py` and `tests/test_policy_guard.py` covering PAN, spaced/hyphenated Aadhaar, `+91` and 10-digit mobile numbers, 12-digit bank accounts, Hinglish `"pakka return"` violations, and clean text.
   - Verify: `pytest tests/test_pii_redactor.py tests/test_policy_guard.py -v` passes 100%.
-- [ ] **T1.3 — Async Database Repository & ADK Tools (`db/repository.py`, `agent/tools.py`)**
+- [x] **T1.3 — Async Database Repository & ADK Tools (`db/repository.py`, `agent/tools.py`)**
   - Implement `DatabaseRepository` and `verify_customer_kyc`, `calculate_sip_or_loan_plan`, and `book_rm_callback` per `docs/plan.md` §4.3–4.4.
   - Write tests in `tests/test_tools.py` covering `VERIFIED` vs `PENDING_VIDEO_KYC` gating, exact EMI math, SIP disclosure injection, and PII redaction inside `book_rm_callback` notes.
   - Verify: `pytest -v` passes all suites with zero failures.
