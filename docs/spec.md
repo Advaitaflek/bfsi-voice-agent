@@ -43,6 +43,11 @@ Build a local, production-grade proof-of-concept of an inbound **Compliant Hingl
 - **REQ-UI-01:** `WHEN` a call is active, `THE SYSTEM SHALL` display a left-hand Voice Console (Start/End Call, Mute toggle, live VAD status indicator, seeded test caller quick-reference cards, and live turn `TTFA` ms badge) and a right-hand Live Compliance Stream updating in real time from PostgreSQL.
 - **REQ-UI-02:** `WHEN` the page loads or a turn completes, `THE SYSTEM SHALL` update a top Cortex-Lite Summary Bar displaying aggregate session count, average `TTFA` (ms), total barge-ins, and compliance pass rate across stored logs.
 
+### 3.7 Production Telemetry & Latency Percentiles
+- **REQ-TEL-01:** `WHEN` a WebSocket call session starts and ends, `THE SYSTEM SHALL` record session lifecycle rollups (`started_at`, `ended_at`, `duration_sec`, `total_turns`, `barge_in_count`, `tool_calls_count`, `compliance_violations`) in `call_sessions`.
+- **REQ-TEL-02:** `WHEN` a turn completes or is interrupted, `THE SYSTEM SHALL` measure and persist split latency metrics in `call_audit_logs`: `server_ttfa_ms` (server VAD speech-end to first model PCM frame), `client_ttfa_ms` (browser speech-end to Web Audio playback schedule), `tool_latency_ms` (wall-clock execution time of deterministic ADK tools), and `barge_in_flush_ms` (browser buffer stop latency on `interrupted`).
+- **REQ-TEL-03:** `WHEN` `GET /api/metrics/summary` is queried, `THE SYSTEM SHALL` compute rolling `p50_ttfa_ms` and `p95_ttfa_ms` percentiles alongside `avg_ttfa_ms`, `total_sessions`, `total_barge_ins`, and `compliance_pass_rate`, and display them in the Cortex-Lite Summary Bar.
+
 ## 4. Non-Functional Requirements & Acceptance Targets
 - **NFR-LAT-01 (Latency):** End-to-end Time-to-First-Audio-Byte (`TTFA`) measured from user VAD speech-end to first downstream audio chunk SHALL target **under 800 ms** on standard broadband.
 - **NFR-REL-01 (Graceful Cleanup):** WebSocket disconnects MUST cancel upstream/downstream `asyncio` tasks and close `LiveRequestQueue` cleanly without orphaned background coroutines.

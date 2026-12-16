@@ -5,6 +5,7 @@ class PCMProcessor extends AudioWorkletProcessor {
     this._chunkSize = 640; // 40 ms at 16 kHz (1280 bytes Int16 LE)
     this._buffer = new Int16Array(this._chunkSize);
     this._offset = 0;
+    this._sumSquares = 0;
     this._inputOffset = 0;
     this._prevSample = 0;
   }
@@ -15,12 +16,17 @@ class PCMProcessor extends AudioWorkletProcessor {
   }
 
   _pushSample(sample) {
-    this._buffer[this._offset++] = this._floatToInt16(sample);
+    const pcmSample = this._floatToInt16(sample);
+    this._buffer[this._offset++] = pcmSample;
+    this._sumSquares += pcmSample * pcmSample;
+
     if (this._offset >= this._chunkSize) {
       const chunk = this._buffer;
+      const rms = Math.sqrt(this._sumSquares / this._chunkSize);
       this._buffer = new Int16Array(this._chunkSize);
       this._offset = 0;
-      this.port.postMessage(chunk.buffer, [chunk.buffer]);
+      this._sumSquares = 0;
+      this.port.postMessage({ pcm: chunk.buffer, rms }, [chunk.buffer]);
     }
   }
 

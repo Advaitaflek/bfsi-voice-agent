@@ -18,6 +18,17 @@ CREATE TABLE IF NOT EXISTS callbacks (
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+CREATE TABLE IF NOT EXISTS call_sessions (
+    session_id VARCHAR(64) PRIMARY KEY,
+    started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    ended_at TIMESTAMPTZ,
+    duration_sec INT,
+    total_turns INT NOT NULL DEFAULT 0,
+    barge_in_count INT NOT NULL DEFAULT 0,
+    tool_calls_count INT NOT NULL DEFAULT 0,
+    compliance_violations INT NOT NULL DEFAULT 0
+);
+
 CREATE TABLE IF NOT EXISTS call_audit_logs (
     log_id SERIAL PRIMARY KEY,
     session_id VARCHAR(64) NOT NULL,
@@ -28,6 +39,10 @@ CREATE TABLE IF NOT EXISTS call_audit_logs (
         compliance_status IN ('COMPLIANT', 'PII_MASKED', 'VIOLATION_GUARANTEED_RETURN')
     ),
     ttfa_ms INT,
+    server_ttfa_ms INT,
+    client_ttfa_ms INT,
+    tool_latency_ms INT,
+    barge_in_flush_ms INT,
     is_barge_in BOOLEAN NOT NULL DEFAULT FALSE,
     tool_called VARCHAR(64),
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()

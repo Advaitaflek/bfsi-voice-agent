@@ -1,6 +1,7 @@
 const els = {
   summarySessions: document.getElementById("summary-sessions"),
   summaryTtfa: document.getElementById("summary-ttfa"),
+  summaryTtfaAvg: document.getElementById("summary-ttfa-avg"),
   summaryBargeIns: document.getElementById("summary-barge-ins"),
   summaryCompliance: document.getElementById("summary-compliance"),
   sessionIdLabel: document.getElementById("session-id-label"),
@@ -14,6 +15,8 @@ const els = {
   callbacksList: document.getElementById("callbacks-list"),
 };
 
+const SPEECH_RMS_THRESHOLD = 500;
+
 let ws = null;
 let sessionId = null;
 let isMuted = false;
@@ -26,6 +29,9 @@ let workletNode = null;
 let silentGain = null;
 let nextPlayTime = 0;
 let interruptFlashTimer = null;
+let lastUserSpeechEndMs = null;
+let clientTtfaRecorded = false;
+let agentCurrentlySpeaking = false;
 const activeSources = new Set();
 
 function setStatus(state) {
@@ -61,6 +67,12 @@ function setControlsActive(active) {
     isMuted = false;
     els.btnMute.textContent = "Mute Mic";
     els.btnMute.classList.remove("is-muted");
+  }
+}
+
+function sendClientMetrics(payload) {
+  if (ws && ws.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify({ type: "client_metrics", ...payload }));
   }
 }
 
@@ -105,6 +117,15 @@ function schedulePlayback(arrayBuffer) {
   const startAt = Math.max(playbackCtx.currentTime + 0.02, nextPlayTime);
   nextPlayTime = startAt + audioBuffer.duration;
   activeSources.add(source);
+
+  if (!clientTtfaRecorded) {
+    clientTtfaRecorded = true;
+    agentCurrentlySpeaking = true;
+    if (lastUserSpeechEndMs !== null) {
+      const clientTtfaMs = Math.max(0, Math.round(performance.now() - lastUserSpeechEndMs));
+      sendClientMetrics({ client_ttfa_ms: clientTtfaMs });
+    }
+  }
 
   source.onended = () => {
     activeSources.delete(source);
@@ -163,6 +184,9 @@ async function cleanupAudio() {
     playbackCtx = null;
   }
 
+  lastUserSpeechEndMs = null;
+  clientTtfaRecorded = false;
+  agentCurrentlySpeaking = false;
   setControlsActive(false);
   isCleaningUp = false;
 }
@@ -177,9 +201,22 @@ function complianceClass(status) {
   return "badge-compliant";
 }
 
+function addTelemetryPill(container, label, value) {
+  if (value === null || value === undefined) {
+    return;
+  }
+  const pill = document.createElement("span");
+  pill.className = "telemetry-pill";
+  pill.textContent = `${label} ${value}ms`;
+  container.appendChild(pill);
+}
+
 function createAuditCard(log) {
   const card = document.createElement("article");
   card.className = `audit-card speaker-${(log.speaker || "SYSTEM").toLowerCase()}`;
+  if (log.log_id !== null && log.log_id !== undefined) {
+    card.dataset.logId = String(log.log_id);
+  }
 
   const header = document.createElement("div");
   header.className = "audit-card-header";
@@ -220,10 +257,14 @@ function createAuditCard(log) {
     leftMeta.appendChild(bargePill);
   }
 
+  const serverTtfa = log.server_ttfa_ms ?? log.ttfa_ms;
+  addTelemetryPill(leftMeta, "Server TTFA", serverTtfa);
+  addTelemetryPill(leftMeta, "Client TTFA", log.client_ttfa_ms);
+  addTelemetryPill(leftMeta, "Tool", log.tool_latency_ms);
+  addTelemetryPill(leftMeta, "Flush", log.barge_in_flush_ms);
+
   const rightMeta = document.createElement("span");
   rightMeta.className = "audit-time";
-  const ttfaPart =
-    log.ttfa_ms !== null && log.ttfa_ms !== undefined ? `${log.ttfa_ms} ms` : "";
   const timePart = log.created_at
     ? new Date(log.created_at).toLocaleTimeString([], {
         hour: "2-digit",
@@ -231,7 +272,7 @@ function createAuditCard(log) {
         second: "2-digit",
       })
     : "";
-  rightMeta.textContent = [ttfaPart, timePart].filter(Boolean).join(" • ");
+  rightMeta.textContent = timePart;
 
   header.appendChild(leftMeta);
   header.appendChild(rightMeta);
@@ -250,7 +291,17 @@ function appendAuditLog(log) {
   if (placeholder) {
     placeholder.remove();
   }
-  els.auditStream.prepend(createAuditCard(log));
+  const newCard = createAuditCard(log);
+  if (log.log_id !== null && log.log_id !== undefined) {
+    const existing = els.auditStream.querySelector(
+      `[data-log-id="${CSS.escape(String(log.log_id))}"]`
+    );
+    if (existing) {
+      existing.replaceWith(newCard);
+      return;
+    }
+  }
+  els.auditStream.prepend(newCard);
 }
 
 function renderCallbacks(callbacks) {
@@ -304,7 +355,10 @@ async function refreshSummary() {
     }
     const data = await resp.json();
     els.summarySessions.textContent = String(data.total_sessions ?? 0);
-    els.summaryTtfa.textContent = `${data.avg_ttfa_ms ?? 0} ms`;
+    els.summaryTtfa.textContent = `${data.p50_ttfa_ms ?? 0} / ${data.p95_ttfa_ms ?? 0} ms`;
+    if (els.summaryTtfaAvg) {
+      els.summaryTtfaAvg.textContent = `Avg: ${data.avg_ttfa_ms ?? 0} ms`;
+    }
     els.summaryBargeIns.textContent = String(data.total_barge_ins ?? 0);
     const rate = Number(data.compliance_pass_rate ?? 100);
     els.summaryCompliance.textContent = `${rate.toFixed(1)}%`;
@@ -335,6 +389,9 @@ async function startCall() {
   els.sessionIdLabel.textContent = sessionId;
   updateTtfaBadge(null);
   isMuted = false;
+  lastUserSpeechEndMs = null;
+  clientTtfaRecorded = false;
+  agentCurrentlySpeaking = false;
 
   els.auditStream.innerHTML = "";
   const waiting = document.createElement("div");
@@ -372,8 +429,15 @@ async function startCall() {
     ws.binaryType = "arraybuffer";
 
     workletNode.port.onmessage = (event) => {
-      if (!isMuted && ws && ws.readyState === WebSocket.OPEN) {
-        ws.send(event.data);
+      const payload = event.data;
+      const pcm = payload instanceof ArrayBuffer ? payload : payload.pcm;
+      const rms = payload instanceof ArrayBuffer ? 0 : payload.rms;
+
+      if (!isMuted && !agentCurrentlySpeaking && rms > SPEECH_RMS_THRESHOLD) {
+        lastUserSpeechEndMs = performance.now();
+      }
+      if (!isMuted && ws && ws.readyState === WebSocket.OPEN && pcm) {
+        ws.send(pcm);
       }
     };
 
@@ -400,9 +464,18 @@ async function startCall() {
       }
 
       if (msg.type === "status") {
+        if (msg.state === "listening") {
+          agentCurrentlySpeaking = false;
+          clientTtfaRecorded = false;
+        }
         setStatus(msg.state || "listening");
       } else if (msg.type === "interrupted") {
+        const flushStart = performance.now();
         flushPlayback();
+        const flushMs = Math.max(0, Math.round(performance.now() - flushStart));
+        agentCurrentlySpeaking = false;
+        clientTtfaRecorded = false;
+        sendClientMetrics({ barge_in_flush_ms: flushMs });
         setStatus("interrupted");
         if (interruptFlashTimer) {
           clearTimeout(interruptFlashTimer);

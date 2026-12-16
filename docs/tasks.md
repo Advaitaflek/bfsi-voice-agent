@@ -32,3 +32,13 @@ Execute strictly in slice order. Do NOT start Slice N+1 until Slice N passes its
 - [ ] **T3.3 — End-to-End Spec Verification Pass**
   - Verify Call 1 (`9820112233` — Rohan Kulkarni, `VERIFIED`): Hinglish code-switching, mid-sentence barge-in, EMI/SIP tool execution, and `[PHONE_REDACTED]` / `[PAN_REDACTED]` in PostgreSQL.
   - Verify Call 2 (`9819445566` — Priya Nair, `PENDING_VIDEO_KYC`): loan limit disclosure blocked and RM callback persisted in `callbacks`.
+
+## Slice 4: Production Telemetry, Latency Percentiles & Session Rollups
+- [x] **T4.1 — PostgreSQL Telemetry Schema, Idempotent Migration & P50/P95 Rollups (`db/init.sql`, `db/repository.py`)**
+  - Add `call_sessions` DDL and split latency columns (`server_ttfa_ms`, `client_ttfa_ms`, `tool_latency_ms`, `barge_in_flush_ms`) to `db/init.sql` and run idempotent startup migrations in `DatabaseRepository.connect()`.
+  - Implement `upsert_session_start()`, `finalize_session()`, `attach_client_metrics()`, and `PERCENTILE_CONT(0.50)` / `PERCENTILE_CONT(0.95)` in `get_cortex_summary()`.
+- [x] **T4.2 — ADK Tool Timing & FastAPI Session/Client Metrics Bridge (`agent/tools.py`, `server/main.py`)**
+  - Return `tool_latency_ms` from `verify_customer_kyc`, `calculate_sip_or_loan_plan`, and `book_rm_callback`.
+  - Track session start/finalize lifecycle, capture `tool_latency_ms` from tool responses, persist `server_ttfa_ms`, and handle upstream `{"type": "client_metrics", ...}` frames.
+- [x] **T4.3 — Browser Client-Perceived TTFA, Barge-In Flush Timing & Cortex-Lite Bar (`frontend/pcm-processor.js`, `frontend/app.js`, `frontend/index.html`)**
+  - Track browser speech-end to playback-schedule latency (`client_ttfa_ms`) and buffer flush duration (`barge_in_flush_ms`), send `client_metrics` over WebSocket, and display `P50 / P95 TTFA (ms)` in the Cortex-Lite Summary Bar and per-turn telemetry pills.

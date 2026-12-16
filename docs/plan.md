@@ -36,6 +36,17 @@ CREATE TABLE IF NOT EXISTS callbacks (
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+CREATE TABLE IF NOT EXISTS call_sessions (
+    session_id VARCHAR(64) PRIMARY KEY,
+    started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    ended_at TIMESTAMPTZ,
+    duration_sec INT,
+    total_turns INT NOT NULL DEFAULT 0,
+    barge_in_count INT NOT NULL DEFAULT 0,
+    tool_calls_count INT NOT NULL DEFAULT 0,
+    compliance_violations INT NOT NULL DEFAULT 0
+);
+
 CREATE TABLE IF NOT EXISTS call_audit_logs (
     log_id SERIAL PRIMARY KEY,
     session_id VARCHAR(64) NOT NULL,
@@ -46,6 +57,10 @@ CREATE TABLE IF NOT EXISTS call_audit_logs (
         compliance_status IN ('COMPLIANT', 'PII_MASKED', 'VIOLATION_GUARANTEED_RETURN')
     ),
     ttfa_ms INT,
+    server_ttfa_ms INT,
+    client_ttfa_ms INT,
+    tool_latency_ms INT,
+    barge_in_flush_ms INT,
     is_barge_in BOOLEAN NOT NULL DEFAULT FALSE,
     tool_called VARCHAR(64),
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
@@ -68,6 +83,7 @@ ON CONFLICT (phone) DO NOTHING;
   - Binary Frame (`bytes`): Raw 16 kHz, 16-bit signed little-endian mono PCM (`audio/pcm;rate=16000`). Ignored if server-side mute flag is active.
   - Text Frame (JSON):
     - `{"type": "mute", "muted": true | false}` (REQ-AUD-03)
+    - `{"type": "client_metrics", "client_ttfa_ms": int | null, "barge_in_flush_ms": int | null}` (REQ-TEL-02)
     - `{"type": "end_call"}` (closes session cleanly)
 - **Downstream (Server -> Client):**
   - Binary Frame (`bytes`): Raw 24 kHz, 16-bit signed little-endian mono PCM audio from Gemini Live.
@@ -79,7 +95,7 @@ ON CONFLICT (phone) DO NOTHING;
 
 ### 3.2 REST Endpoints
 - `GET /api/audit/{session_id}` -> returns `{"session_id": str, "logs": [...], "callbacks": [...]}`
-- `GET /api/metrics/summary` -> returns `{"total_sessions": int, "avg_ttfa_ms": int, "total_barge_ins": int, "compliance_pass_rate": float}` (REQ-UI-02)
+- `GET /api/metrics/summary` -> returns `{"total_sessions": int, "avg_ttfa_ms": int, "p50_ttfa_ms": int, "p95_ttfa_ms": int, "total_barge_ins": int, "compliance_pass_rate": float}` (REQ-UI-02, REQ-TEL-03)
 
 ## 4. Python Module & Function Contracts
 
@@ -132,12 +148,26 @@ class DatabaseRepository:
         ttfa_ms: int | None = None,
         is_barge_in: bool = False,
         tool_called: str | None = None,
+        server_ttfa_ms: int | None = None,
+        client_ttfa_ms: int | None = None,
+        tool_latency_ms: int | None = None,
+        barge_in_flush_ms: int | None = None,
     ) -> dict: ...
+    async def upsert_session_start(self, session_id: str) -> None: ...
+    async def finalize_session(self, session_id: str) -> dict | None: ...
+    async def attach_client_metrics(
+        self,
+        session_id: str,
+        client_ttfa_ms: int | None = None,
+        barge_in_flush_ms: int | None = None,
+    ) -> dict | None: ...
     async def get_session_audit(self, session_id: str) -> dict: ...
     async def get_cortex_summary(self) -> dict: ...
 ```
 
 ### 4.4 `agent/tools.py`
+All three tools measure wall-clock execution duration via `time.perf_counter()` and include `"tool_latency_ms": elapsed_ms` in their returned dictionary (`REQ-TEL-02`).
+
 ```python
 async def verify_customer_kyc(phone: str) -> dict:
     """

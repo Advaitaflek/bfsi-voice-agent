@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import time
 from typing import Any
 
 from compliance.pii_redactor import redact_pii
@@ -11,16 +12,29 @@ SEBI_SIP_DISCLOSURE = (
 )
 
 
+def _elapsed_ms(start_ts: float) -> int:
+    return max(0, int((time.perf_counter() - start_ts) * 1000))
+
+
 async def verify_customer_kyc(phone: str) -> dict[str, Any]:
     """Normalize caller phone to last 10 digits and enforce KYC status gating."""
+    start_ts = time.perf_counter()
     digits = "".join(ch for ch in phone if ch.isdigit())
     if len(digits) < 10:
-        return {"status": "NOT_FOUND", "message": "No customer record found."}
+        return {
+            "status": "NOT_FOUND",
+            "message": "No customer record found.",
+            "tool_latency_ms": _elapsed_ms(start_ts),
+        }
 
     normalized_phone = digits[-10:]
     customer = await repo.get_customer_by_phone(normalized_phone)
     if customer is None:
-        return {"status": "NOT_FOUND", "message": "No customer record found."}
+        return {
+            "status": "NOT_FOUND",
+            "message": "No customer record found.",
+            "tool_latency_ms": _elapsed_ms(start_ts),
+        }
 
     if customer["kyc_status"] != "VERIFIED":
         return {
@@ -28,6 +42,7 @@ async def verify_customer_kyc(phone: str) -> dict[str, Any]:
             "customer_id": customer["customer_id"],
             "full_name": customer["full_name"],
             "restricted": True,
+            "tool_latency_ms": _elapsed_ms(start_ts),
         }
 
     return {
@@ -40,6 +55,7 @@ async def verify_customer_kyc(phone: str) -> dict[str, Any]:
         "existing_sip_inr": customer["existing_sip_inr"],
         "preapproved_loan_inr": customer["preapproved_loan_inr"],
         "restricted": False,
+        "tool_latency_ms": _elapsed_ms(start_ts),
     }
 
 
@@ -53,6 +69,7 @@ async def calculate_sip_or_loan_plan(
     product_type: str, amount_inr: int, tenure_months: int
 ) -> dict[str, Any]:
     """Deterministically compute reducing-balance Loan EMI (11.5% p.a.) or SIP corpus range."""
+    start_ts = time.perf_counter()
     if amount_inr <= 0:
         raise ValueError("amount_inr must be a positive integer.")
     if tenure_months <= 0:
@@ -73,6 +90,7 @@ async def calculate_sip_or_loan_plan(
             "monthly_emi_inr": round(emi, 2),
             "total_payment_inr": total_payment,
             "total_interest_inr": total_interest,
+            "tool_latency_ms": _elapsed_ms(start_ts),
         }
 
     if normalized_type == "SIP":
@@ -88,6 +106,7 @@ async def calculate_sip_or_loan_plan(
                 _sip_future_value(amount_inr, 0.12, tenure_months), 2
             ),
             "disclosure": SEBI_SIP_DISCLOSURE,
+            "tool_latency_ms": _elapsed_ms(start_ts),
         }
 
     raise ValueError("product_type must be either 'SIP' or 'LOAN'.")
@@ -97,6 +116,7 @@ async def book_rm_callback(
     customer_id: int | None, topic: str, preferred_slot: str, notes: str
 ) -> dict[str, Any]:
     """Redact PII from callback notes and topic before persisting to PostgreSQL."""
+    start_ts = time.perf_counter()
     redacted_notes = redact_pii(notes).redacted_text
     redacted_topic = redact_pii(topic).redacted_text
     callback_id = await repo.insert_callback(
@@ -109,4 +129,5 @@ async def book_rm_callback(
         "status": "BOOKED",
         "callback_id": callback_id,
         "preferred_slot": preferred_slot,
+        "tool_latency_ms": _elapsed_ms(start_ts),
     }
