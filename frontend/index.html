@@ -1,0 +1,725 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Aarav — FinTrust India BFSI Voice Agent Console</title>
+  <style>
+    :root {
+      --bg-base: #0b0f17;
+      --bg-panel: rgba(17, 24, 39, 0.78);
+      --bg-card: rgba(24, 33, 52, 0.85);
+      --border-glass: rgba(148, 163, 184, 0.16);
+      --text-primary: #f1f5f9;
+      --text-secondary: #94a3b8;
+      --text-muted: #64748b;
+      --accent-blue: #38bdf8;
+      --accent-green: #10b981;
+      --accent-amber: #f59e0b;
+      --accent-red: #ef4444;
+      --accent-purple: #a855f7;
+      --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      --font-mono: "JetBrains Mono", "Fira Code", Consolas, monospace;
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    body {
+      background: radial-gradient(circle at 15% 10%, rgba(56, 189, 248, 0.08), transparent 40%),
+                  radial-gradient(circle at 85% 90%, rgba(16, 185, 129, 0.06), transparent 40%),
+                  var(--bg-base);
+      color: var(--text-primary);
+      font-family: var(--font-sans);
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+      line-height: 1.45;
+    }
+
+    .app-shell {
+      max-width: 1440px;
+      width: 100%;
+      margin: 0 auto;
+      padding: 18px 22px 24px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+      flex: 1;
+    }
+
+    /* Top Cortex-Lite Summary Bar */
+    .summary-bar {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 12px;
+    }
+
+    .kpi-card {
+      background: var(--bg-panel);
+      backdrop-filter: blur(12px);
+      border: 1px solid var(--border-glass);
+      border-radius: 12px;
+      padding: 14px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .kpi-label {
+      font-size: 0.72rem;
+      font-weight: 600;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--text-secondary);
+    }
+
+    .kpi-value {
+      font-family: var(--font-mono);
+      font-size: 1.45rem;
+      font-weight: 700;
+      color: var(--text-primary);
+    }
+
+    /* Main Split-Screen Grid */
+    .split-grid {
+      display: grid;
+      grid-template-columns: 440px minmax(0, 1fr);
+      gap: 16px;
+      flex: 1;
+      min-height: 0;
+    }
+
+    .panel {
+      background: var(--bg-panel);
+      backdrop-filter: blur(14px);
+      border: 1px solid var(--border-glass);
+      border-radius: 14px;
+      padding: 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+      min-height: 0;
+    }
+
+    .panel-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 12px;
+      border-bottom: 1px solid var(--border-glass);
+      padding-bottom: 12px;
+    }
+
+    .brand-title {
+      font-size: 1.05rem;
+      font-weight: 700;
+      color: var(--text-primary);
+    }
+
+    .brand-subtitle {
+      font-size: 0.78rem;
+      color: var(--text-secondary);
+      margin-top: 2px;
+    }
+
+    .session-pill {
+      font-family: var(--font-mono);
+      font-size: 0.72rem;
+      color: var(--accent-blue);
+      background: rgba(56, 189, 248, 0.1);
+      border: 1px solid rgba(56, 189, 248, 0.28);
+      border-radius: 999px;
+      padding: 4px 10px;
+      white-space: nowrap;
+    }
+
+    /* Voice Orb & Live Telemetry */
+    .voice-stage {
+      background: var(--bg-card);
+      border: 1px solid var(--border-glass);
+      border-radius: 12px;
+      padding: 20px 16px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 14px;
+    }
+
+    .orb-wrap {
+      position: relative;
+      width: 96px;
+      height: 96px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .status-orb {
+      width: 78px;
+      height: 78px;
+      border-radius: 50%;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 4px;
+      background: radial-gradient(circle at 30% 30%, #334155, #0f172a);
+      border: 2px solid rgba(148, 163, 184, 0.3);
+      transition: all 0.2s ease;
+    }
+
+    .wave-bar {
+      width: 4px;
+      height: 12px;
+      border-radius: 999px;
+      background: rgba(241, 245, 249, 0.45);
+      transition: height 0.2s ease;
+    }
+
+    .status-orb.state-listening {
+      background: radial-gradient(circle at 30% 30%, #0ea5e9, #0369a1);
+      border-color: var(--accent-blue);
+      box-shadow: 0 0 28px rgba(56, 189, 248, 0.38);
+      animation: pulse-ring 1.6s infinite ease-in-out;
+    }
+
+    .status-orb.state-listening .wave-bar {
+      background: #e0f2fe;
+      animation: wave-bounce 0.9s infinite ease-in-out;
+    }
+
+    .status-orb.state-speaking {
+      background: radial-gradient(circle at 30% 30%, #10b981, #047857);
+      border-color: var(--accent-green);
+      box-shadow: 0 0 32px rgba(16, 185, 129, 0.48);
+      animation: pulse-ring 0.9s infinite ease-in-out;
+    }
+
+    .status-orb.state-speaking .wave-bar {
+      background: #d1fae5;
+      animation: wave-bounce 0.45s infinite ease-in-out;
+    }
+
+    .status-orb.state-interrupted {
+      background: radial-gradient(circle at 30% 30%, #f59e0b, #b45309);
+      border-color: var(--accent-amber);
+      box-shadow: 0 0 30px rgba(245, 158, 11, 0.55);
+    }
+
+    .status-orb.state-muted {
+      background: radial-gradient(circle at 30% 30%, #475569, #1e293b);
+      border-color: var(--accent-red);
+      box-shadow: 0 0 18px rgba(239, 68, 68, 0.28);
+    }
+
+    .status-orb.state-ended {
+      opacity: 0.72;
+    }
+
+    .wave-bar:nth-child(2) { animation-delay: 0.1s; height: 22px; }
+    .wave-bar:nth-child(3) { animation-delay: 0.2s; height: 30px; }
+    .wave-bar:nth-child(4) { animation-delay: 0.1s; height: 20px; }
+
+    @keyframes pulse-ring {
+      0%, 100% { transform: scale(1); }
+      50% { transform: scale(1.06); }
+    }
+
+    @keyframes wave-bounce {
+      0%, 100% { transform: scaleY(0.55); }
+      50% { transform: scaleY(1.25); }
+    }
+
+    .stage-telemetry {
+      width: 100%;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding-top: 4px;
+    }
+
+    .vad-status {
+      font-size: 0.85rem;
+      font-weight: 600;
+      color: var(--text-primary);
+    }
+
+    .ttfa-wrap {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 0.78rem;
+      color: var(--text-secondary);
+    }
+
+    .ttfa-badge {
+      font-family: var(--font-mono);
+      font-weight: 700;
+      font-size: 0.82rem;
+      padding: 4px 10px;
+      border-radius: 8px;
+      border: 1px solid var(--border-glass);
+    }
+
+    .ttfa-neutral {
+      background: rgba(148, 163, 184, 0.1);
+      color: var(--text-secondary);
+    }
+
+    .ttfa-fast {
+      background: rgba(16, 185, 129, 0.14);
+      border-color: rgba(16, 185, 129, 0.45);
+      color: #34d399;
+    }
+
+    .ttfa-slow {
+      background: rgba(245, 158, 11, 0.14);
+      border-color: rgba(245, 158, 11, 0.45);
+      color: #fbbf24;
+    }
+
+    /* Call Controls */
+    .controls-row {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 10px;
+    }
+
+    button {
+      font-family: var(--font-sans);
+      font-size: 0.84rem;
+      font-weight: 600;
+      border-radius: 10px;
+      border: 1px solid transparent;
+      padding: 10px 12px;
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+
+    button:disabled {
+      opacity: 0.42;
+      cursor: not-allowed;
+    }
+
+    .btn-start {
+      background: #059669;
+      color: #ffffff;
+    }
+    .btn-start:hover:not(:disabled) {
+      background: #10b981;
+    }
+
+    .btn-mute {
+      background: rgba(51, 65, 85, 0.75);
+      border-color: var(--border-glass);
+      color: var(--text-primary);
+    }
+    .btn-mute:hover:not(:disabled) {
+      background: rgba(71, 85, 105, 0.9);
+    }
+    .btn-mute.is-muted {
+      background: rgba(245, 158, 11, 0.2);
+      border-color: rgba(245, 158, 11, 0.5);
+      color: #fcd34d;
+    }
+
+    .btn-end {
+      background: rgba(239, 68, 68, 0.16);
+      border-color: rgba(239, 68, 68, 0.42);
+      color: #fca5a5;
+    }
+    .btn-end:hover:not(:disabled) {
+      background: rgba(239, 68, 68, 0.28);
+    }
+
+    /* Seeded Test Callers */
+    .section-title {
+      font-size: 0.76rem;
+      font-weight: 700;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--text-secondary);
+      margin-bottom: 8px;
+    }
+
+    .caller-list {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .caller-card {
+      background: var(--bg-card);
+      border: 1px solid var(--border-glass);
+      border-radius: 10px;
+      padding: 10px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .caller-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .caller-name {
+      font-size: 0.88rem;
+      font-weight: 600;
+      color: var(--text-primary);
+    }
+
+    .caller-phone {
+      font-family: var(--font-mono);
+      font-size: 0.78rem;
+      color: var(--accent-blue);
+    }
+
+    .caller-meta {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 0.76rem;
+      color: var(--text-secondary);
+    }
+
+    .kyc-tag {
+      font-family: var(--font-mono);
+      font-size: 0.68rem;
+      font-weight: 700;
+      padding: 2px 7px;
+      border-radius: 6px;
+    }
+
+    .kyc-verified {
+      background: rgba(16, 185, 129, 0.14);
+      color: #34d399;
+      border: 1px solid rgba(16, 185, 129, 0.35);
+    }
+
+    .kyc-pending {
+      background: rgba(245, 158, 11, 0.14);
+      color: #fbbf24;
+      border: 1px solid rgba(245, 158, 11, 0.35);
+    }
+
+    /* Right Panel: Compliance Feed & Callbacks */
+    .audit-scroll {
+      flex: 1;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      min-height: 280px;
+      max-height: 430px;
+      padding-right: 4px;
+    }
+
+    .audit-card {
+      background: var(--bg-card);
+      border: 1px solid var(--border-glass);
+      border-left: 3px solid var(--accent-blue);
+      border-radius: 10px;
+      padding: 11px 13px;
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+    }
+
+    .audit-card.speaker-agent {
+      border-left-color: var(--accent-green);
+    }
+
+    .audit-card.speaker-system {
+      border-left-color: var(--accent-amber);
+    }
+
+    .audit-card-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+
+    .audit-meta-group {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+
+    .speaker-pill,
+    .compliance-pill,
+    .pii-pill,
+    .tool-pill,
+    .barge-pill {
+      font-family: var(--font-mono);
+      font-size: 0.68rem;
+      font-weight: 700;
+      padding: 2px 7px;
+      border-radius: 6px;
+    }
+
+    .speaker-pill {
+      background: rgba(148, 163, 184, 0.15);
+      color: var(--text-primary);
+    }
+
+    .badge-compliant {
+      background: rgba(16, 185, 129, 0.16);
+      color: #34d399;
+      border: 1px solid rgba(16, 185, 129, 0.35);
+    }
+
+    .badge-masked {
+      background: rgba(245, 158, 11, 0.16);
+      color: #fbbf24;
+      border: 1px solid rgba(245, 158, 11, 0.38);
+    }
+
+    .badge-violation {
+      background: rgba(239, 68, 68, 0.2);
+      color: #f87171;
+      border: 1px solid rgba(239, 68, 68, 0.5);
+    }
+
+    .pii-pill {
+      background: rgba(168, 85, 247, 0.16);
+      color: #d8b4fe;
+      border: 1px solid rgba(168, 85, 247, 0.35);
+    }
+
+    .tool-pill {
+      background: rgba(56, 189, 248, 0.14);
+      color: #7dd3fc;
+      border: 1px solid rgba(56, 189, 248, 0.32);
+    }
+
+    .barge-pill {
+      background: rgba(245, 158, 11, 0.18);
+      color: #fcd34d;
+    }
+
+    .audit-time {
+      font-family: var(--font-mono);
+      font-size: 0.7rem;
+      color: var(--text-muted);
+    }
+
+    .audit-text {
+      font-size: 0.87rem;
+      color: var(--text-primary);
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+
+    .callbacks-section {
+      border-top: 1px solid var(--border-glass);
+      padding-top: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .callbacks-scroll {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      max-height: 190px;
+      overflow-y: auto;
+      padding-right: 4px;
+    }
+
+    .callback-card {
+      background: var(--bg-card);
+      border: 1px solid var(--border-glass);
+      border-radius: 10px;
+      padding: 10px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .callback-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-family: var(--font-mono);
+      font-size: 0.74rem;
+    }
+
+    .callback-id {
+      color: var(--accent-green);
+      font-weight: 700;
+    }
+
+    .callback-slot {
+      color: var(--accent-blue);
+    }
+
+    .callback-topic {
+      font-size: 0.84rem;
+      font-weight: 600;
+      color: var(--text-primary);
+    }
+
+    .callback-notes {
+      font-size: 0.78rem;
+      color: var(--text-secondary);
+    }
+
+    .empty-state {
+      color: var(--text-muted);
+      font-size: 0.84rem;
+      padding: 18px 12px;
+      text-align: center;
+      border: 1px dashed var(--border-glass);
+      border-radius: 10px;
+    }
+
+    @media (max-width: 980px) {
+      .summary-bar {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+      .split-grid {
+        grid-template-columns: 1fr;
+      }
+    }
+  </style>
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Cortex-Lite Summary Bar (REQ-UI-02) -->
+    <header class="summary-bar" aria-label="Cortex-Lite Summary Metrics">
+      <div class="kpi-card">
+        <span class="kpi-label">Total Sessions</span>
+        <span class="kpi-value" id="summary-sessions">0</span>
+      </div>
+      <div class="kpi-card">
+        <span class="kpi-label">Avg TTFA (ms)</span>
+        <span class="kpi-value" id="summary-ttfa">0 ms</span>
+      </div>
+      <div class="kpi-card">
+        <span class="kpi-label">Total Barge-Ins</span>
+        <span class="kpi-value" id="summary-barge-ins">0</span>
+      </div>
+      <div class="kpi-card">
+        <span class="kpi-label">Compliance Pass Rate</span>
+        <span class="kpi-value" id="summary-compliance">100.0%</span>
+      </div>
+    </header>
+
+    <!-- Main Split-Screen Console (REQ-UI-01) -->
+    <main class="split-grid">
+      <!-- Left Panel: Live Hinglish Voice Console -->
+      <section class="panel" aria-label="Live Voice Console">
+        <div class="panel-header">
+          <div>
+            <h1 class="brand-title">Aarav — FinTrust India BFSI Voice Agent</h1>
+            <p class="brand-subtitle">Full-Duplex Gemini Live BIDI • Hinglish / Hindi / English</p>
+          </div>
+          <span class="session-pill" id="session-id-label">no-session</span>
+        </div>
+
+        <div class="voice-stage">
+          <div class="orb-wrap">
+            <div class="status-orb state-idle" id="status-orb" aria-live="polite">
+              <span class="wave-bar"></span>
+              <span class="wave-bar"></span>
+              <span class="wave-bar"></span>
+              <span class="wave-bar"></span>
+              <span class="wave-bar"></span>
+            </div>
+          </div>
+
+          <div class="stage-telemetry">
+            <div>
+              <span class="kpi-label">VAD State:</span>
+              <span class="vad-status" id="status-text">Idle</span>
+            </div>
+            <div class="ttfa-wrap">
+              <span>TTFA Latency</span>
+              <span class="ttfa-badge ttfa-neutral" id="ttfa-badge">-- ms</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="controls-row">
+          <button type="button" class="btn-start" id="btn-start">Start Call</button>
+          <button type="button" class="btn-mute" id="btn-mute" disabled>Mute Mic</button>
+          <button type="button" class="btn-end" id="btn-end" disabled>End Call</button>
+        </div>
+
+        <div>
+          <h2 class="section-title">Seeded Test Callers (Quick Reference)</h2>
+          <div class="caller-list">
+            <div class="caller-card">
+              <div class="caller-top">
+                <span class="caller-name">Rohan Kulkarni</span>
+                <span class="caller-phone">9820112233</span>
+              </div>
+              <div class="caller-meta">
+                <span>SIP ₹15k • Pre-approved ₹6.5L</span>
+                <span class="kyc-tag kyc-verified">VERIFIED</span>
+              </div>
+            </div>
+
+            <div class="caller-card">
+              <div class="caller-top">
+                <span class="caller-name">Priya Nair</span>
+                <span class="caller-phone">9819445566</span>
+              </div>
+              <div class="caller-meta">
+                <span>Gated / Callback Only</span>
+                <span class="kyc-tag kyc-pending">PENDING_VIDEO_KYC</span>
+              </div>
+            </div>
+
+            <div class="caller-card">
+              <div class="caller-top">
+                <span class="caller-name">Amitabh Deshmukh</span>
+                <span class="caller-phone">9765001122</span>
+              </div>
+              <div class="caller-meta">
+                <span>SIP ₹25k • Pre-approved ₹12L</span>
+                <span class="kyc-tag kyc-verified">VERIFIED</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Right Panel: Live PostgreSQL Compliance & Audit Stream -->
+      <section class="panel" aria-label="Live Compliance and Audit Stream">
+        <div class="panel-header">
+          <div>
+            <h2 class="brand-title">Live PostgreSQL Compliance &amp; Audit Stream</h2>
+            <p class="brand-subtitle">Turn-buffered PII redaction &amp; SEBI regulatory policy guard</p>
+          </div>
+        </div>
+
+        <div class="audit-scroll" id="audit-stream">
+          <div class="empty-state">
+            Click <strong>Start Call</strong> to begin streaming turn audit logs.
+          </div>
+        </div>
+
+        <div class="callbacks-section">
+          <h3 class="section-title">Booked RM Callbacks</h3>
+          <div class="callbacks-scroll" id="callbacks-list">
+            <div class="empty-state">No RM callbacks booked yet.</div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

@@ -25,9 +25,9 @@ Execute strictly in slice order. Do NOT start Slice N+1 until Slice N passes its
   - Verify: Start `uvicorn server.main:app --port 8000` and confirm `GET /api/metrics/summary` returns `200 OK` JSON.
 
 ## Slice 3: Split-Screen "Cortex-Lite" Console UI & End-to-End Acceptance Audit
-- [ ] **T3.1 — Web Audio PCM Capture & Jitter-Buffered Playback (`frontend/pcm-processor.js`, `frontend/app.js`)**
+- [x] **T3.1 — Web Audio PCM Capture & Jitter-Buffered Playback (`frontend/pcm-processor.js`, `frontend/app.js`)**
   - Implement 16 kHz mono PCM upstream capture, Mute toggle (`REQ-AUD-03`), 24 kHz playback queue, and immediate buffer flush on `{"type": "interrupted"}` (`REQ-AUD-02`).
-- [ ] **T3.2 — Split-Screen Enterprise Console (`frontend/index.html`)**
+- [x] **T3.2 — Split-Screen Enterprise Console (`frontend/index.html`)**
   - Build dark-mode split-screen layout with top Cortex-Lite Summary Bar (`REQ-UI-02`), left Voice Console with seeded caller cards and live `TTFA` badge (`REQ-UI-01`), and right real-time compliance & callback stream.
 - [ ] **T3.3 — End-to-End Spec Verification Pass**
   - Verify Call 1 (`9820112233` — Rohan Kulkarni, `VERIFIED`): Hinglish code-switching, mid-sentence barge-in, EMI/SIP tool execution, and `[PHONE_REDACTED]` / `[PAN_REDACTED]` in PostgreSQL.
