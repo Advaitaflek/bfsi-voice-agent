@@ -1,0 +1,187 @@
+# Technical Architecture & Interface Plan (`docs/plan.md`)
+
+Traces directly to `docs/constitution.md` and `docs/spec.md`. All implementations MUST adhere to the schemas, protocols, and function signatures defined below.
+
+## 1. System Runtime & Turn-Buffer Lifecycle
+- Upstream: Browser Mic (48 kHz) -> AudioWorklet (16 kHz Int16 mono PCM) -> WS `/ws/call/{session_id}` -> `LiveRequestQueue` -> ADK `Runner.run_live()` (Gemini Live BIDI).
+- Downstream: ADK `Runner.run_live()` emits:
+  - 24 kHz Int16 mono PCM audio -> WS binary out to browser.
+  - `interrupted` event -> WS JSON flush to browser.
+  - Tool calls -> `agent/tools.py` -> PostgreSQL.
+  - Input/output transcriptions -> Volatile Turn State Buffer (RAM only) -> on `turn_complete` or `interrupted` -> `redact_pii()` + `evaluate_compliance()` -> PostgreSQL `call_audit_logs` -> WS JSON `audit_update` to UI.
+
+### Latency (`TTFA`) & Turn-Buffer Rules
+1. **TTFA Measurement Clock:** `upstream` records `last_user_speech_ts = time.perf_counter()` whenever incoming audio frames arrive after silence or when `input_transcription` updates. When `downstream` receives the first non-empty audio chunk for that turn (`ttfa_recorded == False`), it computes `ttfa_ms = int((time.perf_counter() - last_user_speech_ts) * 1000)` and sets `ttfa_recorded = True`.
+2. **Volatile Turn Buffer:** Each WebSocket session maintains `user_transcript_buf: list[str]`, `agent_transcript_buf: list[str]`, and `last_tool_called: str | None` in memory. Fragments are appended as transcription events arrive and flushed through `redact_pii()` + `evaluate_compliance()` ONLY when `turn_complete` or `interrupted` fires.
+
+## 2. PostgreSQL Schema & Seed Data (`db/init.sql`)
+```sql
+CREATE TABLE IF NOT EXISTS customers (
+    customer_id SERIAL PRIMARY KEY,
+    full_name VARCHAR(100) NOT NULL,
+    phone VARCHAR(15) UNIQUE NOT NULL,
+    pan_last4 VARCHAR(4) NOT NULL,
+    kyc_status VARCHAR(24) NOT NULL CHECK (kyc_status IN ('VERIFIED', 'PENDING_VIDEO_KYC', 'REJECTED')),
+    credit_score INT NOT NULL,
+    existing_sip_inr INT NOT NULL DEFAULT 0,
+    preapproved_loan_inr INT NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS callbacks (
+    callback_id SERIAL PRIMARY KEY,
+    customer_id INT REFERENCES customers(customer_id) ON DELETE SET NULL,
+    topic VARCHAR(120) NOT NULL,
+    preferred_slot VARCHAR(60) NOT NULL,
+    redacted_notes TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS call_audit_logs (
+    log_id SERIAL PRIMARY KEY,
+    session_id VARCHAR(64) NOT NULL,
+    speaker VARCHAR(16) NOT NULL CHECK (speaker IN ('USER', 'AGENT', 'SYSTEM')),
+    raw_redacted_text TEXT NOT NULL,
+    pii_detected_types TEXT[] NOT NULL DEFAULT '{}',
+    compliance_status VARCHAR(32) NOT NULL CHECK (
+        compliance_status IN ('COMPLIANT', 'PII_MASKED', 'VIOLATION_GUARANTEED_RETURN')
+    ),
+    ttfa_ms INT,
+    is_barge_in BOOLEAN NOT NULL DEFAULT FALSE,
+    tool_called VARCHAR(64),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_audit_session_id ON call_audit_logs(session_id, log_id);
+
+INSERT INTO customers (full_name, phone, pan_last4, kyc_status, credit_score, existing_sip_inr, preapproved_loan_inr)
+VALUES
+    ('Rohan Kulkarni', '9820112233', '4821', 'VERIFIED', 785, 15000, 650000),
+    ('Priya Nair', '9819445566', '9034', 'PENDING_VIDEO_KYC', 742, 5000, 0),
+    ('Amitabh Deshmukh', '9765001122', '1198', 'VERIFIED', 810, 25000, 1200000)
+ON CONFLICT (phone) DO NOTHING;
+```
+
+## 3. WebSocket & REST Interface Contracts (`server/main.py`)
+
+### 3.1 WebSocket Endpoint: `WS /ws/call/{session_id}`
+- **Upstream (Client -> Server):**
+  - Binary Frame (`bytes`): Raw 16 kHz, 16-bit signed little-endian mono PCM (`audio/pcm;rate=16000`). Ignored if server-side mute flag is active.
+  - Text Frame (JSON):
+    - `{"type": "mute", "muted": true | false}` (REQ-AUD-03)
+    - `{"type": "end_call"}` (closes session cleanly)
+- **Downstream (Server -> Client):**
+  - Binary Frame (`bytes`): Raw 24 kHz, 16-bit signed little-endian mono PCM audio from Gemini Live.
+  - Text Frame (JSON):
+    - `{"type": "status", "state": "listening" | "speaking" | "interrupted" | "ended"}`
+    - `{"type": "interrupted"}` (REQ-AUD-02: instructs browser to drop queued playback audio immediately)
+    - `{"type": "metrics", "ttfa_ms": 540}` (NFR-LAT-01)
+    - `{"type": "audit_update", "log": { ...CallAuditLogDict... }}` (REQ-UI-01)
+
+### 3.2 REST Endpoints
+- `GET /api/audit/{session_id}` -> returns `{"session_id": str, "logs": [...], "callbacks": [...]}`
+- `GET /api/metrics/summary` -> returns `{"total_sessions": int, "avg_ttfa_ms": int, "total_barge_ins": int, "compliance_pass_rate": float}` (REQ-UI-02)
+
+## 4. Python Module & Function Contracts
+
+### 4.1 `compliance/pii_redactor.py`
+```python
+from pydantic import BaseModel
+
+class RedactionResult(BaseModel):
+    redacted_text: str
+    detected_types: list[str]  # Ordered unique values from: "PAN", "AADHAAR", "PHONE", "ACCOUNT"
+
+def redact_pii(text: str) -> RedactionResult:
+    """
+    Deterministic regex replacement executed in strict specificity order:
+    1. PAN: r'\b[A-Za-z]{5}[0-9]{4}[A-Za-z]\b' -> '[PAN_REDACTED]'
+    2. Aadhaar: r'\b[2-9]{1}[0-9]{3}[\s\-]?[0-9]{4}[\s\-]?[0-9]{4}\b' -> '[AADHAAR_REDACTED]'
+    3. Indian Mobile: r'(?<!\d)(?:\+91[\s\-]?)?[6-9]\d{9}(?!\d)' -> '[PHONE_REDACTED]'
+    4. Bank Account (9-18 digits not already masked): r'(?<!\d)\d{9,18}(?!\d)' -> '[ACCOUNT_REDACTED]'
+    """
+```
+
+### 4.2 `compliance/policy_guard.py`
+```python
+def evaluate_compliance(speaker: str, redacted_text: str, pii_types: list[str]) -> str:
+    """
+    Returns one of:
+    - 'VIOLATION_GUARANTEED_RETURN' if speaker == 'AGENT' and text matches prohibited return promises
+      (e.g., 'guaranteed return', 'fixed return', 'pakka return', '100% safe return', 'assured return').
+    - 'PII_MASKED' if len(pii_types) > 0.
+    - 'COMPLIANT' otherwise.
+    """
+```
+
+### 4.3 `db/repository.py`
+```python
+class DatabaseRepository:
+    async def connect(self, dsn: str) -> None: ...
+    async def close(self) -> None: ...
+    async def get_customer_by_phone(self, phone: str) -> dict | None: ...
+    async def insert_callback(
+        self, customer_id: int | None, topic: str, preferred_slot: str, redacted_notes: str
+    ) -> int: ...
+    async def insert_audit_log(
+        self,
+        session_id: str,
+        speaker: str,
+        raw_redacted_text: str,
+        pii_detected_types: list[str],
+        compliance_status: str,
+        ttfa_ms: int | None = None,
+        is_barge_in: bool = False,
+        tool_called: str | None = None,
+    ) -> dict: ...
+    async def get_session_audit(self, session_id: str) -> dict: ...
+    async def get_cortex_summary(self) -> dict: ...
+```
+
+### 4.4 `agent/tools.py`
+```python
+async def verify_customer_kyc(phone: str) -> dict:
+    """
+    Normalizes last 10 digits of phone and queries PostgreSQL customers table.
+    - If not found: returns {"status": "NOT_FOUND", "message": "No customer record found."}
+    - If kyc_status != 'VERIFIED': returns {"status": kyc_status, "customer_id": id, "full_name": name, "restricted": True}
+    - If kyc_status == 'VERIFIED': returns full profile including existing_sip_inr and preapproved_loan_inr.
+    """
+
+async def calculate_sip_or_loan_plan(product_type: str, amount_inr: int, tenure_months: int) -> dict:
+    """
+    product_type: 'SIP' or 'LOAN'.
+    - LOAN: Exact reducing-balance EMI at 11.5% p.a.
+      EMI = P * r * (1+r)^n / ((1+r)^n - 1), where r = 0.115 / 12.
+    - SIP: Illustrative future value at 10% and 12% p.a. monthly compounding, plus mandatory string:
+      disclosure = "Mutual fund investments are subject to market risks; returns are illustrative and not guaranteed."
+    """
+
+async def book_rm_callback(
+    customer_id: int | None, topic: str, preferred_slot: str, notes: str
+) -> dict:
+    """
+    Runs redact_pii(notes) before calling repo.insert_callback().
+    Returns {"status": "BOOKED", "callback_id": callback_id, "preferred_slot": preferred_slot}.
+    """
+```
+
+### 4.5 `agent/voice_agent.py`
+```python
+def build_agent() -> Agent:
+    """Creates google.adk.agents.Agent(name='aarav_bfsi_agent', model=..., instruction=SYSTEM_PROMPT, tools=[...])."""
+
+def build_run_config() -> RunConfig:
+    """
+    Returns RunConfig(
+        streaming_mode=StreamingMode.BIDI,
+        response_modalities=["AUDIO"],
+        input_audio_transcription=types.AudioTranscriptionConfig(),
+        output_audio_transcription=types.AudioTranscriptionConfig(),
+    )
+    """
+```
+
+## 5. Frontend Audio & UI Architecture (`frontend/`)
+1. `frontend/pcm-processor.js`: `AudioWorkletProcessor` downsampling Float32 mic input to 16000 Hz Int16 PCM (~40 ms chunks / 640 samples).
+2. `frontend/app.js`: 24 kHz Int16 PCM playback scheduler tracking `activeSources: Set<AudioBufferSourceNode>`. On `{"type": "interrupted"}`, stops all active nodes immediately and resets `nextPlayTime`.
+3. `frontend/index.html`: Dark-mode split-screen UI with top Cortex-Lite Summary Bar (`REQ-UI-02`), left Voice Console with seeded caller cards and live `TTFA` badge (`REQ-UI-01`), and right real-time compliance & callback stream.

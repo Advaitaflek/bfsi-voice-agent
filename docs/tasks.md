@@ -1,0 +1,34 @@
+# Ordered Implementation Tasks (`docs/tasks.md`)
+
+Execute strictly in slice order. Do NOT start Slice N+1 until Slice N passes its verification gate.
+
+## Slice 1: Infrastructure, Compliance Guardrails & Deterministic Tools
+- [ ] **T1.1 — Dependencies & Docker Postgres (`requirements.txt`, `docker-compose.yml`, `db/init.sql`)**
+  - Implement per `docs/plan.md` §2.
+  - Verify: `docker compose up -d` and confirm `customers` table contains 3 seeded rows (`Rohan Kulkarni`, `Priya Nair`, `Amitabh Deshmukh`).
+- [ ] **T1.2 — PII Redactor & Policy Guard (`compliance/pii_redactor.py`, `compliance/policy_guard.py`)**
+  - Implement `redact_pii()` and `evaluate_compliance()` per `docs/plan.md` §4.1–4.2.
+  - Write unit tests in `tests/test_pii_redactor.py` and `tests/test_policy_guard.py` covering PAN, spaced/hyphenated Aadhaar, `+91` and 10-digit mobile numbers, 12-digit bank accounts, Hinglish `"pakka return"` violations, and clean text.
+  - Verify: `pytest tests/test_pii_redactor.py tests/test_policy_guard.py -v` passes 100%.
+- [ ] **T1.3 — Async Database Repository & ADK Tools (`db/repository.py`, `agent/tools.py`)**
+  - Implement `DatabaseRepository` and `verify_customer_kyc`, `calculate_sip_or_loan_plan`, and `book_rm_callback` per `docs/plan.md` §4.3–4.4.
+  - Write tests in `tests/test_tools.py` covering `VERIFIED` vs `PENDING_VIDEO_KYC` gating, exact EMI math, SIP disclosure injection, and PII redaction inside `book_rm_callback` notes.
+  - Verify: `pytest -v` passes all suites with zero failures.
+
+## Slice 2: Google ADK Bidirectional Streaming & FastAPI WebSocket Bridge
+- [ ] **T2.1 — Hinglish BFSI System Prompt & ADK Live Runner (`agent/prompts.py`, `agent/voice_agent.py`)**
+  - Write `SYSTEM_PROMPT` enforcing Hinglish/English/Hindi register matching, concise 1–3 sentence spoken turns without Markdown/emojis, strict KYC gating (`REQ-KYC-01..03`), and SEBI return rules (`REQ-FIN-01`).
+  - Implement `build_agent()` and `build_run_config()` per `docs/plan.md` §4.5.
+- [ ] **T2.2 — FastAPI WebSocket Orchestrator & Audit REST API (`server/main.py`)**
+  - Implement lifespan startup/shutdown for `DatabaseRepository`, static file mounting at `/`, `GET /api/audit/{session_id}`, `GET /api/metrics/summary`, and `WS /ws/call/{session_id}` per `docs/plan.md` §1 & §3.
+  - Implement volatile turn buffers, `TTFA` timer, `interrupted` forwarding, and clean task cancellation on disconnect (`NFR-REL-01`).
+  - Verify: Start `uvicorn server.main:app --port 8000` and confirm `GET /api/metrics/summary` returns `200 OK` JSON.
+
+## Slice 3: Split-Screen "Cortex-Lite" Console UI & End-to-End Acceptance Audit
+- [ ] **T3.1 — Web Audio PCM Capture & Jitter-Buffered Playback (`frontend/pcm-processor.js`, `frontend/app.js`)**
+  - Implement 16 kHz mono PCM upstream capture, Mute toggle (`REQ-AUD-03`), 24 kHz playback queue, and immediate buffer flush on `{"type": "interrupted"}` (`REQ-AUD-02`).
+- [ ] **T3.2 — Split-Screen Enterprise Console (`frontend/index.html`)**
+  - Build dark-mode split-screen layout with top Cortex-Lite Summary Bar (`REQ-UI-02`), left Voice Console with seeded caller cards and live `TTFA` badge (`REQ-UI-01`), and right real-time compliance & callback stream.
+- [ ] **T3.3 — End-to-End Spec Verification Pass**
+  - Verify Call 1 (`9820112233` — Rohan Kulkarni, `VERIFIED`): Hinglish code-switching, mid-sentence barge-in, EMI/SIP tool execution, and `[PHONE_REDACTED]` / `[PAN_REDACTED]` in PostgreSQL.
+  - Verify Call 2 (`9819445566` — Priya Nair, `PENDING_VIDEO_KYC`): loan limit disclosure blocked and RM callback persisted in `callbacks`.
