@@ -16,10 +16,10 @@ Execute strictly in slice order. Do NOT start Slice N+1 until Slice N passes its
   - Verify: `pytest -v` passes all suites with zero failures.
 
 ## Slice 2: Google ADK Bidirectional Streaming & FastAPI WebSocket Bridge
-- [ ] **T2.1 — Hinglish BFSI System Prompt & ADK Live Runner (`agent/prompts.py`, `agent/voice_agent.py`)**
+- [x] **T2.1 — Hinglish BFSI System Prompt & ADK Live Runner (`agent/prompts.py`, `agent/voice_agent.py`)**
   - Write `SYSTEM_PROMPT` enforcing Hinglish/English/Hindi register matching, concise 1–3 sentence spoken turns without Markdown/emojis, strict KYC gating (`REQ-KYC-01..03`), and SEBI return rules (`REQ-FIN-01`).
   - Implement `build_agent()` and `build_run_config()` per `docs/plan.md` §4.5.
-- [ ] **T2.2 — FastAPI WebSocket Orchestrator & Audit REST API (`server/main.py`)**
+- [x] **T2.2 — FastAPI WebSocket Orchestrator & Audit REST API (`server/main.py`)**
   - Implement lifespan startup/shutdown for `DatabaseRepository`, static file mounting at `/`, `GET /api/audit/{session_id}`, `GET /api/metrics/summary`, and `WS /ws/call/{session_id}` per `docs/plan.md` §1 & §3.
   - Implement volatile turn buffers, `TTFA` timer, `interrupted` forwarding, and clean task cancellation on disconnect (`NFR-REL-01`).
   - Verify: Start `uvicorn server.main:app --port 8000` and confirm `GET /api/metrics/summary` returns `200 OK` JSON.
