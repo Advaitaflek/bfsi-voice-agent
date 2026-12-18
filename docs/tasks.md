@@ -53,3 +53,5 @@ Execute strictly in slice order. Do NOT start Slice N+1 until Slice N passes its
   - Handle `{"type": "dtmf_pin", ...}` and `{"type": "dtmf_cancel"}` in `server/main.py` without exposing digits to the LLM or logs, emitting `request_pin`, `pin_result`, and `AUTH_BLOCKED` audit rows.
 - [x] **T5.3 — Simulated DTMF Keypad UI & Auth Verification Tests (`frontend/index.html`, `frontend/app.js`, `tests/test_auth.py`)**
   - Add simulated DTMF 4-digit keypad UI with local Web Audio dual-tone beeps, demo PIN hints on caller cards, `AUTH_BLOCKED` badge styling, and update/add `tests/test_tools.py` and `tests/test_auth.py`.
+- [x] **T5.4 — Unverified Callback Isolation (`agent/voice_agent.py`, `agent/tools.py`, `agent/prompts.py`, `tests/test_auth.py`)**
+  - Force `customer_id = NULL` and prepend `[UNVERIFIED] ` to callback notes for unauthenticated sessions in both `enforce_session_auth` (mutating `args` in-place) and `book_rm_callback` (defense-in-depth), update prompt guidance, and verify via `pytest`.

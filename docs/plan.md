@@ -209,11 +209,13 @@ async def calculate_sip_or_loan_plan(product_type: str, amount_inr: int, tenure_
     """
 
 async def book_rm_callback(
-    customer_id: int | None, topic: str, preferred_slot: str, notes: str, tool_context: ToolContext
+    customer_id: int | None, topic: str, preferred_slot: str, notes: str, tool_context: ToolContext | None = None
 ) -> dict:
     """
-    Enforces session-bound customer_id check when verified, runs redact_pii(notes) before calling repo.insert_callback().
-    Returns {"status": "BOOKED", "callback_id": callback_id, "preferred_slot": preferred_slot}.
+    Runs redact_pii(notes) first, then enforces session-bound authorization independently:
+    - Unauthenticated (no verified_customer_id): forces customer_id = None, prepends '[UNVERIFIED] ' once to redacted_notes, sets verification_state = 'UNVERIFIED'.
+    - Authenticated: rejects mismatched non-null customer_id != verified_customer_id with ACCESS_DENIED_CROSS_USER; otherwise persists with verified_customer_id and verification_state = 'VERIFIED'.
+    Returns {"status": "BOOKED", "callback_id": callback_id, "preferred_slot": preferred_slot, "verification_state": ..., "tool_latency_ms": ...}.
     """
 ```
 
@@ -222,7 +224,12 @@ async def book_rm_callback(
 async def enforce_session_auth(
     tool: BaseTool, args: dict[str, Any], tool_context: ToolContext
 ) -> dict[str, Any] | None:
-    """before_tool_callback blocking cross-user verify_customer_kyc or book_rm_callback calls."""
+    """
+    before_tool_callback enforcing session authorization:
+    - Blocks cross-user verify_customer_kyc or mismatched book_rm_callback for verified sessions (ACCESS_DENIED_CROSS_USER).
+    - For verified book_rm_callback with customer_id=None, mutates args['customer_id'] = verified_customer_id in-place.
+    - For unauthenticated book_rm_callback, mutates args in-place (args['customer_id'] = None, prepends '[UNVERIFIED] ' once to args['notes']) and returns None.
+    """
 
 def build_agent() -> Agent:
     """Creates google.adk.agents.Agent(name='aarav_bfsi_agent', model=..., instruction=SYSTEM_PROMPT, tools=[...], before_tool_callback=enforce_session_auth)."""

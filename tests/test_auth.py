@@ -219,3 +219,183 @@ async def test_zero_pin_leak_and_auth_blocked_summary_rate(db_connection) -> Non
             await conn.execute(
                 "DELETE FROM call_audit_logs WHERE session_id = $1", session_id
             )
+
+
+@pytest.mark.asyncio
+async def test_unverified_book_rm_callback_direct_forces_null_and_redacts_pii(
+    db_connection,
+) -> None:
+    unauth_ctx = _FakeToolContext()
+    raw_pan = "ABCDE1234F"
+    raw_phone = "9820112233"
+    callback_id: int | None = None
+
+    try:
+        res = await book_rm_callback(
+            customer_id=1,  # spoofed customer_id from unauthenticated caller
+            topic="General SIP Inquiry",
+            preferred_slot="Tomorrow 3:00 PM",
+            notes=f"PAN {raw_pan}, call on {raw_phone}",
+            tool_context=unauth_ctx,
+        )
+        assert res["status"] == "BOOKED"
+        assert res["verification_state"] == "UNVERIFIED"
+        callback_id = res["callback_id"]
+
+        pool = db_connection._require_pool()
+        async with pool.acquire() as conn:
+            row = await conn.fetchrow(
+                "SELECT customer_id, redacted_notes FROM callbacks WHERE callback_id = $1",
+                callback_id,
+            )
+            assert row is not None
+            assert row["customer_id"] is None
+            assert row["redacted_notes"].startswith("[UNVERIFIED] ")
+            assert raw_pan not in row["redacted_notes"]
+            assert raw_phone not in row["redacted_notes"]
+            assert "[PAN_REDACTED]" in row["redacted_notes"]
+            assert "[PHONE_REDACTED]" in row["redacted_notes"]
+    finally:
+        if callback_id is not None:
+            pool = db_connection._require_pool()
+            async with pool.acquire() as conn:
+                await conn.execute(
+                    "DELETE FROM callbacks WHERE callback_id = $1", callback_id
+                )
+
+
+@pytest.mark.asyncio
+async def test_before_tool_callback_mutates_unverified_callback_in_place_no_double_prefix(
+    db_connection,
+) -> None:
+    unauth_ctx = _FakeToolContext()
+    args: dict[str, Any] = {
+        "customer_id": 2,
+        "topic": "Loan Calculator Followup",
+        "preferred_slot": "Friday 11:00 AM",
+        "notes": "Caller wants generic EMI breakdown.",
+    }
+    args_ref = args
+    callback_id: int | None = None
+
+    try:
+        hook_res = await enforce_session_auth(
+            _FakeTool("book_rm_callback"), args, unauth_ctx
+        )
+        assert hook_res is None
+        assert args is args_ref
+        assert args["customer_id"] is None
+        assert args["notes"] == "[UNVERIFIED] Caller wants generic EMI breakdown."
+
+        # Calling hook again on already-prefixed notes must not double-prefix
+        hook_res_2 = await enforce_session_auth(
+            _FakeTool("book_rm_callback"), args, unauth_ctx
+        )
+        assert hook_res_2 is None
+        assert args["notes"] == "[UNVERIFIED] Caller wants generic EMI breakdown."
+
+        # Executing tool with sanitized args also must not double-prefix
+        booked = await book_rm_callback(
+            customer_id=args["customer_id"],
+            topic=args["topic"],
+            preferred_slot=args["preferred_slot"],
+            notes=args["notes"],
+            tool_context=unauth_ctx,
+        )
+        assert booked["status"] == "BOOKED"
+        assert booked["verification_state"] == "UNVERIFIED"
+        callback_id = booked["callback_id"]
+
+        pool = db_connection._require_pool()
+        async with pool.acquire() as conn:
+            row = await conn.fetchrow(
+                "SELECT customer_id, redacted_notes FROM callbacks WHERE callback_id = $1",
+                callback_id,
+            )
+            assert row is not None
+            assert row["customer_id"] is None
+            assert row["redacted_notes"] == "[UNVERIFIED] Caller wants generic EMI breakdown."
+    finally:
+        if callback_id is not None:
+            pool = db_connection._require_pool()
+            async with pool.acquire() as conn:
+                await conn.execute(
+                    "DELETE FROM callbacks WHERE callback_id = $1", callback_id
+                )
+
+
+@pytest.mark.asyncio
+async def test_authenticated_book_rm_callback_binds_verified_id_and_blocks_mismatch(
+    db_connection,
+) -> None:
+    rohan_ctx = _FakeToolContext(
+        state={"verified_customer_id": 1, "verified_phone": "9820112233"}
+    )
+    callback_id: int | None = None
+    pool = db_connection._require_pool()
+
+    try:
+        # customer_id=None gets bound in-place to verified_customer_id=1
+        ok_args: dict[str, Any] = {
+            "customer_id": None,
+            "topic": "Preapproved Loan Docs",
+            "preferred_slot": "Monday 10:00 AM",
+            "notes": "Verified caller ready for loan disbursal.",
+        }
+        assert (
+            await enforce_session_auth(
+                _FakeTool("book_rm_callback"), ok_args, rohan_ctx
+            )
+            is None
+        )
+        assert ok_args["customer_id"] == 1
+
+        booked = await book_rm_callback(
+            customer_id=ok_args["customer_id"],
+            topic=ok_args["topic"],
+            preferred_slot=ok_args["preferred_slot"],
+            notes=ok_args["notes"],
+            tool_context=rohan_ctx,
+        )
+        assert booked["status"] == "BOOKED"
+        assert booked["verification_state"] == "VERIFIED"
+        callback_id = booked["callback_id"]
+
+        async with pool.acquire() as conn:
+            row = await conn.fetchrow(
+                "SELECT customer_id, redacted_notes FROM callbacks WHERE callback_id = $1",
+                callback_id,
+            )
+            assert row is not None
+            assert row["customer_id"] == 1
+            assert not row["redacted_notes"].startswith("[UNVERIFIED]")
+
+        # Mismatched customer_id=2 must be blocked with zero DB inserts
+        before_count = await conn.fetchval("SELECT COUNT(*) FROM callbacks") if False else None
+        async with pool.acquire() as conn:
+            before_count = await conn.fetchval("SELECT COUNT(*) FROM callbacks")
+
+        blocked_hook = await enforce_session_auth(
+            _FakeTool("book_rm_callback"), {"customer_id": 2}, rohan_ctx
+        )
+        assert blocked_hook is not None
+        assert blocked_hook["status"] == "ACCESS_DENIED_CROSS_USER"
+
+        blocked_tool = await book_rm_callback(
+            customer_id=2,
+            topic="Cross user spoof",
+            preferred_slot="Today 4 PM",
+            notes="Should not persist",
+            tool_context=rohan_ctx,
+        )
+        assert blocked_tool["status"] == "ACCESS_DENIED_CROSS_USER"
+
+        async with pool.acquire() as conn:
+            after_count = await conn.fetchval("SELECT COUNT(*) FROM callbacks")
+            assert after_count == before_count
+    finally:
+        if callback_id is not None:
+            async with pool.acquire() as conn:
+                await conn.execute(
+                    "DELETE FROM callbacks WHERE callback_id = $1", callback_id
+                )

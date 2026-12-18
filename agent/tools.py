@@ -194,34 +194,51 @@ async def book_rm_callback(
     topic: str,
     preferred_slot: str,
     notes: str,
-    tool_context: ToolContext,
+    tool_context: ToolContext | None = None,
 ) -> dict[str, Any]:
-    """Enforce session-bound customer_id and redact PII before saving RM callback."""
+    """Redact PII first, then enforce session-bound isolation before saving RM callback."""
     start_ts = time.perf_counter()
-    sync_tool_context_auth_state(tool_context)
+    verified_cid: int | None = None
+    if tool_context is not None:
+        sync_tool_context_auth_state(tool_context)
+        raw_verified_cid = tool_context.state.get("verified_customer_id")
+        if raw_verified_cid is not None:
+            verified_cid = int(raw_verified_cid)
 
-    verified_cid = tool_context.state.get("verified_customer_id")
-    if verified_cid is not None and customer_id is not None and int(customer_id) != int(verified_cid):
-        return {
-            "status": "ACCESS_DENIED_CROSS_USER",
-            "message": (
-                "This session is already verified for another customer. "
-                "Cross-account callback booking is blocked."
-            ),
-            "tool_latency_ms": _elapsed_ms(start_ts),
-        }
-
-    redacted_notes = redact_pii(notes).redacted_text
+    redacted_notes = redact_pii(notes).redacted_text.strip()
     redacted_topic = redact_pii(topic).redacted_text
+
+    if verified_cid is None:
+        effective_customer_id: int | None = None
+        verification_state = "UNVERIFIED"
+        if not redacted_notes.startswith("[UNVERIFIED]"):
+            final_notes = f"[UNVERIFIED] {redacted_notes}".strip()
+        else:
+            final_notes = redacted_notes
+    else:
+        if customer_id is not None and int(customer_id) != verified_cid:
+            return {
+                "status": "ACCESS_DENIED_CROSS_USER",
+                "message": (
+                    "This session is already verified for another customer. "
+                    "Cross-account callback booking is blocked."
+                ),
+                "tool_latency_ms": _elapsed_ms(start_ts),
+            }
+        effective_customer_id = verified_cid
+        verification_state = "VERIFIED"
+        final_notes = redacted_notes
+
     callback_id = await repo.insert_callback(
-        customer_id=customer_id,
+        customer_id=effective_customer_id,
         topic=redacted_topic,
         preferred_slot=preferred_slot,
-        redacted_notes=redacted_notes,
+        redacted_notes=final_notes,
     )
     return {
         "status": "BOOKED",
         "callback_id": callback_id,
         "preferred_slot": preferred_slot,
+        "verification_state": verification_state,
         "tool_latency_ms": _elapsed_ms(start_ts),
     }

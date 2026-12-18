@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import os
 from typing import Any
 
@@ -24,21 +25,19 @@ load_dotenv()
 
 APP_NAME = "bfsi_voice_agent"
 session_service = InMemorySessionService()
+logger = logging.getLogger(__name__)
 
 
 async def enforce_session_auth(
     tool: BaseTool, args: dict[str, Any], tool_context: ToolContext
 ) -> dict[str, Any] | None:
-    """ADK before_tool_callback blocking cross-account access once a session is verified."""
+    """ADK before_tool_callback enforcing session-bound auth and unverified callback isolation."""
     session_id = sync_tool_context_auth_state(tool_context)
     verified_cid = tool_context.state.get("verified_customer_id")
-    if verified_cid is None:
-        return None
-
     tool_name = getattr(tool, "name", "")
     verified_phone = tool_context.state.get("verified_phone")
 
-    if tool_name == "verify_customer_kyc":
+    if tool_name == "verify_customer_kyc" and verified_cid is not None:
         requested_phone = normalize_phone(str(args.get("phone", "")))
         if requested_phone and requested_phone != verified_phone:
             tool_context.state["pending_security_event"] = "CROSS_USER_BLOCKED"
@@ -55,6 +54,19 @@ async def enforce_session_auth(
             }
 
     if tool_name == "book_rm_callback":
+        if verified_cid is None:
+            if args.get("customer_id") is not None:
+                logger.info(
+                    "[AUTH] Stripped model-supplied customer_id for unverified callback."
+                )
+            args["customer_id"] = None
+            raw_notes = str(args.get("notes") or "").strip()
+            if not raw_notes.startswith("[UNVERIFIED]"):
+                args["notes"] = f"[UNVERIFIED] {raw_notes}".strip()
+            else:
+                args["notes"] = raw_notes
+            return None
+
         requested_cid = args.get("customer_id")
         if requested_cid is not None and int(requested_cid) != int(verified_cid):
             tool_context.state["pending_security_event"] = "CROSS_USER_BLOCKED"
@@ -69,6 +81,9 @@ async def enforce_session_auth(
                     "Cross-account callback booking is blocked."
                 ),
             }
+        if requested_cid is None:
+            args["customer_id"] = int(verified_cid)
+        return None
 
     return None
 

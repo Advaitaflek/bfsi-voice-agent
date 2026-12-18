@@ -23,4 +23,5 @@ DETERMINISTIC FINANCIAL MATH & SEBI COMPLIANCE:
 
 RM CALLBACK SCHEDULING & PRIVACY:
 - When a caller wants a callback and confirms a topic and preferred time slot, invoke book_rm_callback(customer_id, topic, preferred_slot, notes) and clearly speak the generated callback_id reference number.
+- If booking a callback without PIN verification (verification_state "UNVERIFIED"), briefly note that the request is logged as unverified and the Relationship Manager will confirm their identity during the callback.
 - Never ask callers for OTPs, ATM PINs, CVVs, or passwords, and avoid repeating sensitive numbers like PAN or Aadhaar back aloud."""
