@@ -6,7 +6,10 @@ CREATE TABLE IF NOT EXISTS customers (
     kyc_status VARCHAR(24) NOT NULL CHECK (kyc_status IN ('VERIFIED', 'PENDING_VIDEO_KYC', 'REJECTED')),
     credit_score INT NOT NULL,
     existing_sip_inr INT NOT NULL DEFAULT 0,
-    preapproved_loan_inr INT NOT NULL DEFAULT 0
+    preapproved_loan_inr INT NOT NULL DEFAULT 0,
+    pin_hash TEXT,
+    failed_auth_attempts INT NOT NULL DEFAULT 0,
+    locked_until TIMESTAMPTZ
 );
 
 CREATE TABLE IF NOT EXISTS callbacks (
@@ -36,7 +39,7 @@ CREATE TABLE IF NOT EXISTS call_audit_logs (
     raw_redacted_text TEXT NOT NULL,
     pii_detected_types TEXT[] NOT NULL DEFAULT '{}',
     compliance_status VARCHAR(32) NOT NULL CHECK (
-        compliance_status IN ('COMPLIANT', 'PII_MASKED', 'VIOLATION_GUARANTEED_RETURN')
+        compliance_status IN ('COMPLIANT', 'PII_MASKED', 'VIOLATION_GUARANTEED_RETURN', 'AUTH_BLOCKED')
     ),
     ttfa_ms INT,
     server_ttfa_ms INT,

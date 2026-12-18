@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 import os
+from typing import Any
+
 import pytest
 import pytest_asyncio
 
@@ -18,6 +21,17 @@ DEFAULT_DSN = os.getenv(
 )
 
 
+@dataclass
+class _FakeSession:
+    id: str = "test_tools_session"
+
+
+@dataclass
+class _FakeToolContext:
+    state: dict[str, Any] = field(default_factory=dict)
+    session: _FakeSession = field(default_factory=_FakeSession)
+
+
 @pytest_asyncio.fixture
 async def db_connection():
     await repo.connect(DEFAULT_DSN)
@@ -27,7 +41,10 @@ async def db_connection():
 
 @pytest.mark.asyncio
 async def test_verify_customer_kyc_verified(db_connection) -> None:
-    res = await verify_customer_kyc("+91-9820112233")
+    ctx = _FakeToolContext(
+        state={"verified_customer_id": 1, "verified_phone": "9820112233"}
+    )
+    res = await verify_customer_kyc("+91-9820112233", ctx)
     assert res["status"] == "VERIFIED"
     assert res["full_name"] == "Rohan Kulkarni"
     assert res["existing_sip_inr"] == 15000
@@ -37,7 +54,10 @@ async def test_verify_customer_kyc_verified(db_connection) -> None:
 
 @pytest.mark.asyncio
 async def test_verify_customer_kyc_pending_restricted(db_connection) -> None:
-    res = await verify_customer_kyc("9819445566")
+    ctx = _FakeToolContext(
+        state={"verified_customer_id": 2, "verified_phone": "9819445566"}
+    )
+    res = await verify_customer_kyc("9819445566", ctx)
     assert res["status"] == "PENDING_VIDEO_KYC"
     assert res["full_name"] == "Priya Nair"
     assert res["restricted"] is True
@@ -47,10 +67,11 @@ async def test_verify_customer_kyc_pending_restricted(db_connection) -> None:
 
 @pytest.mark.asyncio
 async def test_verify_customer_kyc_not_found(db_connection) -> None:
-    res_unknown = await verify_customer_kyc("9999988888")
+    ctx = _FakeToolContext()
+    res_unknown = await verify_customer_kyc("9999988888", ctx)
     assert res_unknown["status"] == "NOT_FOUND"
 
-    res_short = await verify_customer_kyc("12345")
+    res_short = await verify_customer_kyc("12345", ctx)
     assert res_short["status"] == "NOT_FOUND"
 
 
@@ -99,12 +120,16 @@ async def test_book_rm_callback_redacts_pii_in_postgres(db_connection) -> None:
     raw_pan = "ABCDE1234F"
     raw_aadhaar = "2345 6789 0123"
     raw_phone = "9819445566"
+    ctx = _FakeToolContext(
+        state={"verified_customer_id": 2, "verified_phone": "9819445566"}
+    )
 
     booking = await book_rm_callback(
         customer_id=2,
         topic="Video KYC and Loan Inquiry",
         preferred_slot="Tomorrow 11:00 AM",
         notes=f"Customer PAN {raw_pan}, Aadhaar {raw_aadhaar}, call on {raw_phone}.",
+        tool_context=ctx,
     )
     assert booking["status"] == "BOOKED"
     callback_id = booking["callback_id"]

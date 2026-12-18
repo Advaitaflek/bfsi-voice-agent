@@ -24,7 +24,10 @@ CREATE TABLE IF NOT EXISTS customers (
     kyc_status VARCHAR(24) NOT NULL CHECK (kyc_status IN ('VERIFIED', 'PENDING_VIDEO_KYC', 'REJECTED')),
     credit_score INT NOT NULL,
     existing_sip_inr INT NOT NULL DEFAULT 0,
-    preapproved_loan_inr INT NOT NULL DEFAULT 0
+    preapproved_loan_inr INT NOT NULL DEFAULT 0,
+    pin_hash TEXT,
+    failed_auth_attempts INT NOT NULL DEFAULT 0,
+    locked_until TIMESTAMPTZ
 );
 
 CREATE TABLE IF NOT EXISTS callbacks (
@@ -54,7 +57,7 @@ CREATE TABLE IF NOT EXISTS call_audit_logs (
     raw_redacted_text TEXT NOT NULL,
     pii_detected_types TEXT[] NOT NULL DEFAULT '{}',
     compliance_status VARCHAR(32) NOT NULL CHECK (
-        compliance_status IN ('COMPLIANT', 'PII_MASKED', 'VIOLATION_GUARANTEED_RETURN')
+        compliance_status IN ('COMPLIANT', 'PII_MASKED', 'VIOLATION_GUARANTEED_RETURN', 'AUTH_BLOCKED')
     ),
     ttfa_ms INT,
     server_ttfa_ms INT,
@@ -84,6 +87,8 @@ ON CONFLICT (phone) DO NOTHING;
   - Text Frame (JSON):
     - `{"type": "mute", "muted": true | false}` (REQ-AUD-03)
     - `{"type": "client_metrics", "client_ttfa_ms": int | null, "barge_in_flush_ms": int | null}` (REQ-TEL-02)
+    - `{"type": "dtmf_pin", "pin": "1234"}` (REQ-AUTH-01: verified directly by FastAPI, never forwarded to LLM)
+    - `{"type": "dtmf_cancel"}` (REQ-AUTH-01)
     - `{"type": "end_call"}` (closes session cleanly)
 - **Downstream (Server -> Client):**
   - Binary Frame (`bytes`): Raw 24 kHz, 16-bit signed little-endian mono PCM audio from Gemini Live.
@@ -92,10 +97,12 @@ ON CONFLICT (phone) DO NOTHING;
     - `{"type": "interrupted"}` (REQ-AUD-02: instructs browser to drop queued playback audio immediately)
     - `{"type": "metrics", "ttfa_ms": 540}` (NFR-LAT-01)
     - `{"type": "audit_update", "log": { ...CallAuditLogDict... }}` (REQ-UI-01)
+    - `{"type": "request_pin", "masked_phone": "******2233", "full_name": "...", "attempts_remaining": 3}` (REQ-AUTH-01)
+    - `{"type": "pin_result", "status": "VERIFIED" | "INVALID_PIN" | "LOCKED" | "CANCELLED", "attempts_remaining": int | null, "locked_until": str | null, "kyc_status": str | null, "full_name": str | null}` (REQ-AUTH-01, REQ-AUTH-03)
 
 ### 3.2 REST Endpoints
 - `GET /api/audit/{session_id}` -> returns `{"session_id": str, "logs": [...], "callbacks": [...]}`
-- `GET /api/metrics/summary` -> returns `{"total_sessions": int, "avg_ttfa_ms": int, "p50_ttfa_ms": int, "p95_ttfa_ms": int, "total_barge_ins": int, "compliance_pass_rate": float}` (REQ-UI-02, REQ-TEL-03)
+- `GET /api/metrics/summary` -> returns `{"total_sessions": int, "avg_ttfa_ms": int, "p50_ttfa_ms": int, "p95_ttfa_ms": int, "total_barge_ins": int, "compliance_pass_rate": float}` (REQ-UI-02, REQ-TEL-03; defensive `'AUTH_BLOCKED'` rows count as guardrail passes in `compliance_pass_rate`, not agent violations)
 
 ## 4. Python Module & Function Contracts
 
@@ -129,12 +136,26 @@ def evaluate_compliance(speaker: str, redacted_text: str, pii_types: list[str]) 
     """
 ```
 
+### 4.2b `compliance/auth.py`
+```python
+def validate_pin_format(pin: str) -> bool: ...  # Strictly ^\d{4}$
+def hash_pin(pin: str) -> str: ...             # Salted hashlib.scrypt: scrypt$<salt_hex>$<digest_hex>
+def verify_pin(pin: str, stored_hash: str) -> bool: ...  # Constant-time hmac.compare_digest
+def mask_phone(phone: str) -> str: ...         # Returns ******2233
+```
+
 ### 4.3 `db/repository.py`
 ```python
 class DatabaseRepository:
     async def connect(self, dsn: str) -> None: ...
     async def close(self) -> None: ...
     async def get_customer_by_phone(self, phone: str) -> dict | None: ...
+    async def get_customer_by_id(self, customer_id: int) -> dict | None: ...
+    async def get_customer_auth_state(self, phone: str) -> dict | None: ...
+    async def record_failed_pin_attempt(
+        self, customer_id: int, max_attempts: int = 3, lockout_minutes: int = 15
+    ) -> dict: ...
+    async def reset_failed_pin_attempts(self, customer_id: int) -> None: ...
     async def insert_callback(
         self, customer_id: int | None, topic: str, preferred_slot: str, redacted_notes: str
     ) -> int: ...
@@ -169,12 +190,13 @@ class DatabaseRepository:
 All three tools measure wall-clock execution duration via `time.perf_counter()` and include `"tool_latency_ms": elapsed_ms` in their returned dictionary (`REQ-TEL-02`).
 
 ```python
-async def verify_customer_kyc(phone: str) -> dict:
+async def verify_customer_kyc(phone: str, tool_context: ToolContext) -> dict:
     """
-    Normalizes last 10 digits of phone and queries PostgreSQL customers table.
-    - If not found: returns {"status": "NOT_FOUND", "message": "No customer record found."}
-    - If kyc_status != 'VERIFIED': returns {"status": kyc_status, "customer_id": id, "full_name": name, "restricted": True}
-    - If kyc_status == 'VERIFIED': returns full profile including existing_sip_inr and preapproved_loan_inr.
+    Normalizes last 10 digits of phone and enforces DTMF PIN + session binding:
+    - If session is already verified for a different phone: returns ACCESS_DENIED_CROSS_USER.
+    - If session is verified for this phone: returns KYC-gated customer profile (omitting pin_hash).
+    - If locked: returns ACCOUNT_LOCKED.
+    - Otherwise sets pending_auth_phone / pending_auth_customer_id in session state and returns PIN_REQUIRED.
     """
 
 async def calculate_sip_or_loan_plan(product_type: str, amount_inr: int, tenure_months: int) -> dict:
@@ -187,18 +209,23 @@ async def calculate_sip_or_loan_plan(product_type: str, amount_inr: int, tenure_
     """
 
 async def book_rm_callback(
-    customer_id: int | None, topic: str, preferred_slot: str, notes: str
+    customer_id: int | None, topic: str, preferred_slot: str, notes: str, tool_context: ToolContext
 ) -> dict:
     """
-    Runs redact_pii(notes) before calling repo.insert_callback().
+    Enforces session-bound customer_id check when verified, runs redact_pii(notes) before calling repo.insert_callback().
     Returns {"status": "BOOKED", "callback_id": callback_id, "preferred_slot": preferred_slot}.
     """
 ```
 
 ### 4.5 `agent/voice_agent.py`
 ```python
+async def enforce_session_auth(
+    tool: BaseTool, args: dict[str, Any], tool_context: ToolContext
+) -> dict[str, Any] | None:
+    """before_tool_callback blocking cross-user verify_customer_kyc or book_rm_callback calls."""
+
 def build_agent() -> Agent:
-    """Creates google.adk.agents.Agent(name='aarav_bfsi_agent', model=..., instruction=SYSTEM_PROMPT, tools=[...])."""
+    """Creates google.adk.agents.Agent(name='aarav_bfsi_agent', model=..., instruction=SYSTEM_PROMPT, tools=[...], before_tool_callback=enforce_session_auth)."""
 
 def build_run_config() -> RunConfig:
     """

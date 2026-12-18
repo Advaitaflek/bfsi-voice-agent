@@ -502,6 +502,170 @@
       border: 1px solid rgba(239, 68, 68, 0.5);
     }
 
+    .badge-auth-blocked {
+      background: linear-gradient(135deg, rgba(168, 85, 247, 0.22), rgba(239, 68, 68, 0.22));
+      color: #f0abfc;
+      border: 1px solid rgba(239, 68, 68, 0.55);
+    }
+
+    /* Auth Shield & Simulated DTMF Keypad */
+    .auth-shield {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 9px 12px;
+      border-radius: 10px;
+      font-size: 0.8rem;
+      font-weight: 600;
+      border: 1px solid var(--border-glass);
+    }
+    .auth-shield[hidden] {
+      display: none;
+    }
+    .auth-shield.shield-verified {
+      background: rgba(16, 185, 129, 0.14);
+      border-color: rgba(16, 185, 129, 0.45);
+      color: #34d399;
+    }
+    .auth-shield.shield-locked {
+      background: rgba(239, 68, 68, 0.16);
+      border-color: rgba(239, 68, 68, 0.5);
+      color: #fca5a5;
+    }
+
+    .dtmf-keypad {
+      background: rgba(15, 23, 42, 0.96);
+      border: 1px solid rgba(56, 189, 248, 0.4);
+      border-radius: 12px;
+      padding: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 11px;
+      box-shadow: 0 12px 30px rgba(0, 0, 0, 0.45);
+      animation: slide-down 0.2s ease-out;
+    }
+    .dtmf-keypad[hidden] {
+      display: none;
+    }
+    .dtmf-keypad.shake {
+      animation: keypad-shake 0.35s ease-in-out;
+    }
+
+    @keyframes slide-down {
+      from { opacity: 0; transform: translateY(-6px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+
+    @keyframes keypad-shake {
+      0%, 100% { transform: translateX(0); }
+      20%, 60% { transform: translateX(-6px); }
+      40%, 80% { transform: translateX(6px); }
+    }
+
+    .dtmf-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 8px;
+    }
+    .dtmf-title {
+      font-size: 0.85rem;
+      font-weight: 700;
+      color: var(--accent-blue);
+    }
+    .dtmf-sub {
+      font-size: 0.74rem;
+      color: var(--text-secondary);
+      margin-top: 2px;
+    }
+    .dtmf-attempts {
+      font-family: var(--font-mono);
+      font-size: 0.72rem;
+      color: #fbbf24;
+      background: rgba(245, 158, 11, 0.14);
+      border: 1px solid rgba(245, 158, 11, 0.35);
+      border-radius: 999px;
+      padding: 2px 8px;
+      white-space: nowrap;
+    }
+
+    .pin-slots {
+      display: flex;
+      justify-content: center;
+      gap: 12px;
+      padding: 6px 0;
+    }
+    .pin-dot {
+      width: 38px;
+      height: 42px;
+      border-radius: 9px;
+      border: 1px solid rgba(148, 163, 184, 0.35);
+      background: rgba(11, 15, 23, 0.8);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 1.35rem;
+      color: transparent;
+      transition: all 0.12s ease;
+    }
+    .pin-dot.is-filled {
+      border-color: var(--accent-blue);
+      background: rgba(56, 189, 248, 0.14);
+      color: var(--text-primary);
+    }
+
+    .dtmf-feedback {
+      min-height: 18px;
+      text-align: center;
+      font-size: 0.76rem;
+      font-weight: 600;
+    }
+    .dtmf-feedback.feedback-warn {
+      color: #fbbf24;
+    }
+    .dtmf-feedback.feedback-lock {
+      color: #f87171;
+    }
+
+    .dtmf-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 8px;
+    }
+    .dtmf-key {
+      background: rgba(30, 41, 59, 0.9);
+      border: 1px solid var(--border-glass);
+      color: var(--text-primary);
+      font-family: var(--font-mono);
+      font-size: 1rem;
+      font-weight: 700;
+      padding: 10px 6px;
+      border-radius: 9px;
+    }
+    .dtmf-key:hover:not(:disabled) {
+      background: rgba(56, 189, 248, 0.18);
+      border-color: rgba(56, 189, 248, 0.45);
+    }
+    .dtmf-key-action {
+      font-family: var(--font-sans);
+      font-size: 0.78rem;
+      color: var(--text-secondary);
+    }
+    .dtmf-cancel-btn {
+      width: 100%;
+      background: rgba(51, 65, 85, 0.55);
+      border: 1px solid var(--border-glass);
+      color: var(--text-secondary);
+      font-size: 0.78rem;
+      padding: 7px 10px;
+      border-radius: 8px;
+    }
+    .dtmf-cancel-btn:hover:not(:disabled) {
+      background: rgba(71, 85, 105, 0.75);
+      color: var(--text-primary);
+    }
+
     .pii-pill {
       background: rgba(168, 85, 247, 0.16);
       color: #d8b4fe;
@@ -670,13 +834,58 @@
           <button type="button" class="btn-end" id="btn-end" disabled>End Call</button>
         </div>
 
+        <!-- Session Auth Shield & Simulated DTMF Keypad (REQ-AUTH-01..03) -->
+        <div class="auth-shield" id="auth-shield" hidden>
+          <span id="auth-shield-text">Session Verified</span>
+          <span id="auth-shield-badge"></span>
+        </div>
+
+        <div class="dtmf-keypad" id="dtmf-keypad" hidden aria-label="Secure DTMF PIN Keypad">
+          <div class="dtmf-header">
+            <div>
+              <div class="dtmf-title">Secure DTMF PIN Verification</div>
+              <div class="dtmf-sub">
+                <span id="dtmf-caller-name">Caller</span> •
+                <span id="dtmf-masked-phone">******0000</span>
+              </div>
+            </div>
+            <span class="dtmf-attempts" id="dtmf-attempts">3 attempts left</span>
+          </div>
+
+          <div class="pin-slots" aria-label="4-digit masked PIN">
+            <span class="pin-dot" id="pin-dot-0">•</span>
+            <span class="pin-dot" id="pin-dot-1">•</span>
+            <span class="pin-dot" id="pin-dot-2">•</span>
+            <span class="pin-dot" id="pin-dot-3">•</span>
+          </div>
+
+          <div class="dtmf-feedback" id="dtmf-feedback">Enter 4-digit PIN (never speak PIN aloud)</div>
+
+          <div class="dtmf-grid" id="dtmf-grid">
+            <button type="button" class="dtmf-key" data-digit="1">1</button>
+            <button type="button" class="dtmf-key" data-digit="2">2</button>
+            <button type="button" class="dtmf-key" data-digit="3">3</button>
+            <button type="button" class="dtmf-key" data-digit="4">4</button>
+            <button type="button" class="dtmf-key" data-digit="5">5</button>
+            <button type="button" class="dtmf-key" data-digit="6">6</button>
+            <button type="button" class="dtmf-key" data-digit="7">7</button>
+            <button type="button" class="dtmf-key" data-digit="8">8</button>
+            <button type="button" class="dtmf-key" data-digit="9">9</button>
+            <button type="button" class="dtmf-key dtmf-key-action" data-action="clear">Clear</button>
+            <button type="button" class="dtmf-key" data-digit="0">0</button>
+            <button type="button" class="dtmf-key dtmf-key-action" data-action="backspace">⌫</button>
+          </div>
+
+          <button type="button" class="dtmf-cancel-btn" id="btn-dtmf-cancel">Cancel Verification</button>
+        </div>
+
         <div>
           <h2 class="section-title">Seeded Test Callers (Quick Reference)</h2>
           <div class="caller-list">
             <div class="caller-card">
               <div class="caller-top">
                 <span class="caller-name">Rohan Kulkarni</span>
-                <span class="caller-phone">9820112233</span>
+                <span class="caller-phone">9820112233 • Demo PIN: 1408</span>
               </div>
               <div class="caller-meta">
                 <span>SIP ₹15k • Pre-approved ₹6.5L</span>
@@ -687,7 +896,7 @@
             <div class="caller-card">
               <div class="caller-top">
                 <span class="caller-name">Priya Nair</span>
-                <span class="caller-phone">9819445566</span>
+                <span class="caller-phone">9819445566 • Demo PIN: 2509</span>
               </div>
               <div class="caller-meta">
                 <span>Gated / Callback Only</span>
@@ -698,7 +907,7 @@
             <div class="caller-card">
               <div class="caller-top">
                 <span class="caller-name">Amitabh Deshmukh</span>
-                <span class="caller-phone">9765001122</span>
+                <span class="caller-phone">9765001122 • Demo PIN: 3610</span>
               </div>
               <div class="caller-meta">
                 <span>SIP ₹25k • Pre-approved ₹12L</span>

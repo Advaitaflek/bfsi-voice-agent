@@ -4,6 +4,14 @@ from typing import Any
 
 import asyncpg
 
+from compliance.auth import hash_pin
+
+_DEMO_PINS: tuple[tuple[str, str], ...] = (
+    ("9820112233", "1408"),  # Rohan Kulkarni
+    ("9819445566", "2509"),  # Priya Nair
+    ("9765001122", "3610"),  # Amitabh Deshmukh
+)
+
 
 class DatabaseRepository:
     """Async PostgreSQL repository backed by an asyncpg connection pool."""
@@ -17,7 +25,7 @@ class DatabaseRepository:
         return self._pool
 
     async def connect(self, dsn: str) -> None:
-        """Initialize the asyncpg pool and run idempotent telemetry migrations."""
+        """Initialize the asyncpg pool and run idempotent telemetry & auth migrations."""
         if self._pool is None:
             self._pool = await asyncpg.create_pool(dsn=dsn, min_size=1, max_size=10)
             await self._run_migrations()
@@ -39,9 +47,50 @@ class DatabaseRepository:
             ALTER TABLE call_audit_logs ADD COLUMN IF NOT EXISTS client_ttfa_ms INT;
             ALTER TABLE call_audit_logs ADD COLUMN IF NOT EXISTS tool_latency_ms INT;
             ALTER TABLE call_audit_logs ADD COLUMN IF NOT EXISTS barge_in_flush_ms INT;
+
+            ALTER TABLE customers ADD COLUMN IF NOT EXISTS pin_hash TEXT;
+            ALTER TABLE customers ADD COLUMN IF NOT EXISTS failed_auth_attempts INT NOT NULL DEFAULT 0;
+            ALTER TABLE customers ADD COLUMN IF NOT EXISTS locked_until TIMESTAMPTZ;
+
+            DO $$
+            DECLARE
+                c_name TEXT;
+            BEGIN
+                FOR c_name IN
+                    SELECT conname
+                    FROM pg_constraint
+                    WHERE conrelid = 'call_audit_logs'::regclass
+                      AND contype = 'c'
+                      AND pg_get_constraintdef(oid) ILIKE '%compliance_status%'
+                LOOP
+                    EXECUTE format('ALTER TABLE call_audit_logs DROP CONSTRAINT %I', c_name);
+                END LOOP;
+
+                ALTER TABLE call_audit_logs
+                    ADD CONSTRAINT call_audit_logs_compliance_status_check
+                    CHECK (
+                        compliance_status IN (
+                            'COMPLIANT',
+                            'PII_MASKED',
+                            'VIOLATION_GUARANTEED_RETURN',
+                            'AUTH_BLOCKED'
+                        )
+                    );
+            END $$;
         """
         async with pool.acquire() as conn:
             await conn.execute(migration_sql)
+            for phone, demo_pin in _DEMO_PINS:
+                pin_digest = hash_pin(demo_pin)
+                await conn.execute(
+                    """
+                    UPDATE customers
+                    SET pin_hash = $1
+                    WHERE phone = $2 AND pin_hash IS NULL
+                    """,
+                    pin_digest,
+                    phone,
+                )
 
     async def close(self) -> None:
         """Close the asyncpg connection pool cleanly."""
@@ -50,7 +99,7 @@ class DatabaseRepository:
             self._pool = None
 
     async def get_customer_by_phone(self, phone: str) -> dict[str, Any] | None:
-        """Fetch a customer profile by 10-digit phone number."""
+        """Fetch a customer profile by 10-digit phone number (never returns pin_hash)."""
         pool = self._require_pool()
         query = """
             SELECT customer_id, full_name, phone, pan_last4, kyc_status,
@@ -61,6 +110,78 @@ class DatabaseRepository:
         async with pool.acquire() as conn:
             row = await conn.fetchrow(query, phone)
         return dict(row) if row is not None else None
+
+    async def get_customer_by_id(self, customer_id: int) -> dict[str, Any] | None:
+        """Fetch a customer profile by customer_id (never returns pin_hash)."""
+        pool = self._require_pool()
+        query = """
+            SELECT customer_id, full_name, phone, pan_last4, kyc_status,
+                   credit_score, existing_sip_inr, preapproved_loan_inr
+            FROM customers
+            WHERE customer_id = $1
+        """
+        async with pool.acquire() as conn:
+            row = await conn.fetchrow(query, customer_id)
+        return dict(row) if row is not None else None
+
+    async def get_customer_auth_state(self, phone: str) -> dict[str, Any] | None:
+        """Internal auth lookup returning pin_hash, failed_auth_attempts, and locked_until."""
+        pool = self._require_pool()
+        query = """
+            SELECT customer_id, full_name, phone, kyc_status,
+                   pin_hash, failed_auth_attempts, locked_until
+            FROM customers
+            WHERE phone = $1
+        """
+        async with pool.acquire() as conn:
+            row = await conn.fetchrow(query, phone)
+        return dict(row) if row is not None else None
+
+    async def record_failed_pin_attempt(
+        self,
+        customer_id: int,
+        max_attempts: int = 3,
+        lockout_minutes: int = 15,
+    ) -> dict[str, Any]:
+        """Atomically increment failed PIN count and trigger lockout at threshold."""
+        pool = self._require_pool()
+        query = """
+            UPDATE customers
+            SET
+                failed_auth_attempts = failed_auth_attempts + 1,
+                locked_until = CASE
+                    WHEN failed_auth_attempts + 1 >= $2
+                    THEN NOW() + make_interval(mins => $3)
+                    ELSE locked_until
+                END
+            WHERE customer_id = $1
+            RETURNING failed_auth_attempts, locked_until
+        """
+        async with pool.acquire() as conn:
+            row = await conn.fetchrow(query, customer_id, max_attempts, lockout_minutes)
+        if row is None:
+            return {"attempts_remaining": 0, "locked": True, "locked_until": None}
+        failed = int(row["failed_auth_attempts"])
+        locked = failed >= max_attempts or row["locked_until"] is not None
+        attempts_remaining = max(0, max_attempts - failed)
+        locked_until = row["locked_until"].isoformat() if row["locked_until"] is not None else None
+        return {
+            "failed_auth_attempts": failed,
+            "attempts_remaining": attempts_remaining,
+            "locked": locked,
+            "locked_until": locked_until,
+        }
+
+    async def reset_failed_pin_attempts(self, customer_id: int) -> None:
+        """Reset failed PIN attempts and clear lockout after successful authentication."""
+        pool = self._require_pool()
+        query = """
+            UPDATE customers
+            SET failed_auth_attempts = 0, locked_until = NULL
+            WHERE customer_id = $1
+        """
+        async with pool.acquire() as conn:
+            await conn.execute(query, customer_id)
 
     async def insert_callback(
         self,
@@ -273,7 +394,13 @@ class DatabaseRepository:
                 COALESCE(SUM(CASE WHEN is_barge_in THEN 1 ELSE 0 END), 0)::INT AS total_barge_ins,
                 COUNT(*)::INT AS total_logs,
                 COALESCE(
-                    SUM(CASE WHEN compliance_status != 'VIOLATION_GUARANTEED_RETURN' THEN 1 ELSE 0 END),
+                    SUM(
+                        CASE
+                            WHEN compliance_status IN ('COMPLIANT', 'PII_MASKED', 'AUTH_BLOCKED')
+                            THEN 1
+                            ELSE 0
+                        END
+                    ),
                     0
                 )::INT AS passed_logs
             FROM call_audit_logs

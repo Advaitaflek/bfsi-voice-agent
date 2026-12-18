@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 import json
 import math
 import os
@@ -13,9 +14,17 @@ from dotenv import load_dotenv
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.staticfiles import StaticFiles
 from google.adk.agents import LiveRequestQueue
+from google.adk.events import Event, EventActions
 from google.genai import types
 
 from agent.voice_agent import APP_NAME, build_run_config, build_runner, session_service
+from compliance.auth import (
+    clear_session_auth_state,
+    get_session_auth_state,
+    update_session_auth_state,
+    validate_pin_format,
+    verify_pin,
+)
 from compliance.pii_redactor import redact_pii
 from compliance.policy_guard import evaluate_compliance
 from db.repository import repo
@@ -58,17 +67,21 @@ def _to_optional_int(value: Any) -> int | None:
         return None
 
 
-def _extract_tool_latency_ms(fn_response: Any) -> int | None:
+def _unwrap_tool_response(fn_response: Any) -> dict[str, Any] | None:
     payload = getattr(fn_response, "response", None)
     if not isinstance(payload, dict):
         return None
-    direct = _to_optional_int(payload.get("tool_latency_ms"))
-    if direct is not None:
-        return direct
     nested = payload.get("result")
     if isinstance(nested, dict):
-        return _to_optional_int(nested.get("tool_latency_ms"))
-    return None
+        return nested
+    return payload
+
+
+def _extract_tool_latency_ms(fn_response: Any) -> int | None:
+    unwrapped = _unwrap_tool_response(fn_response)
+    if unwrapped is None:
+        return None
+    return _to_optional_int(unwrapped.get("tool_latency_ms"))
 
 
 @asynccontextmanager
@@ -141,15 +154,268 @@ async def call_websocket(websocket: WebSocket, session_id: str) -> None:
         except (WebSocketDisconnect, RuntimeError):
             pass
 
-    def _record_tool_response(fn_response: Any) -> None:
+    async def log_system_security_event(
+        text: str, compliance_status: str = "COMPLIANT"
+    ) -> None:
+        row = await repo.insert_audit_log(
+            session_id=session_id,
+            speaker="SYSTEM",
+            raw_redacted_text=text,
+            pii_detected_types=[],
+            compliance_status=compliance_status,
+            ttfa_ms=None,
+            is_barge_in=False,
+            tool_called=None,
+        )
+        await safe_send_json({"type": "audit_update", "log": row})
+
+    async def sync_adk_session_state(state_delta: dict[str, Any]) -> None:
+        current_session = await session_service.get_session(
+            app_name=APP_NAME,
+            user_id=user_id,
+            session_id=session_id,
+        )
+        if current_session is not None:
+            await session_service.append_event(
+                session=current_session,
+                event=Event(
+                    invocation_id=f"auth_{int(time.time() * 1000)}",
+                    author="system",
+                    actions=EventActions(state_delta=state_delta),
+                ),
+            )
+
+    def send_llm_system_notice(notice_text: str) -> None:
+        live_request_queue.send_content(
+            types.Content(
+                role="user",
+                parts=[types.Part.from_text(text=notice_text)],
+            )
+        )
+
+    async def handle_tool_response(fn_response: Any) -> None:
         resp_id = getattr(fn_response, "id", None)
         if resp_id:
             if resp_id in seen_response_ids:
                 return
             seen_response_ids.add(resp_id)
+
         latency_ms = _extract_tool_latency_ms(fn_response)
         if latency_ms is not None:
             pending_tool_latencies.append(latency_ms)
+
+        payload = _unwrap_tool_response(fn_response)
+        if payload is None:
+            return
+
+        status = payload.get("status")
+        if status == "PIN_REQUIRED":
+            await safe_send_json(
+                {
+                    "type": "request_pin",
+                    "masked_phone": payload.get("masked_phone"),
+                    "full_name": payload.get("full_name"),
+                    "attempts_remaining": payload.get("attempts_remaining", 3),
+                }
+            )
+        elif status == "ACCESS_DENIED_CROSS_USER":
+            update_session_auth_state(session_id, pending_security_event=None)
+            await log_system_security_event(
+                "[AUTH] Cross-account access blocked for verified session (CROSS_USER_BLOCKED).",
+                compliance_status="AUTH_BLOCKED",
+            )
+        elif status == "ACCOUNT_LOCKED":
+            await log_system_security_event(
+                "[AUTH] Account temporarily locked due to failed PIN attempts (LOCKED).",
+                compliance_status="AUTH_BLOCKED",
+            )
+
+    async def handle_dtmf_pin(raw_pin: Any) -> None:
+        pin = str(raw_pin or "")
+        pending_phone = get_session_auth_state(session_id).get("pending_auth_phone")
+        if not pending_phone:
+            adk_sess = await session_service.get_session(
+                app_name=APP_NAME, user_id=user_id, session_id=session_id
+            )
+            if adk_sess is not None:
+                pending_phone = adk_sess.state.get("pending_auth_phone")
+
+        if not pending_phone or not validate_pin_format(pin):
+            await safe_send_json(
+                {
+                    "type": "pin_result",
+                    "status": "INVALID_PIN",
+                    "attempts_remaining": None,
+                    "locked_until": None,
+                    "kyc_status": None,
+                    "full_name": None,
+                }
+            )
+            return
+
+        auth_state = await repo.get_customer_auth_state(str(pending_phone))
+        if auth_state is None:
+            await safe_send_json(
+                {
+                    "type": "pin_result",
+                    "status": "INVALID_PIN",
+                    "attempts_remaining": None,
+                    "locked_until": None,
+                    "kyc_status": None,
+                    "full_name": None,
+                }
+            )
+            return
+
+        customer_id = int(auth_state["customer_id"])
+        locked_until = auth_state.get("locked_until")
+        now_utc = datetime.now(timezone.utc)
+
+        if locked_until is not None and locked_until > now_utc:
+            await log_system_security_event(
+                "[AUTH] Rejected keypad PIN attempt during active 15-minute lockout (LOCKED).",
+                compliance_status="AUTH_BLOCKED",
+            )
+            await safe_send_json(
+                {
+                    "type": "pin_result",
+                    "status": "LOCKED",
+                    "attempts_remaining": 0,
+                    "locked_until": locked_until.isoformat(),
+                    "kyc_status": auth_state["kyc_status"],
+                    "full_name": auth_state["full_name"],
+                }
+            )
+            send_llm_system_notice(
+                "[SYSTEM_AUTH_NOTICE] Caller PIN attempt rejected because the account is temporarily "
+                "locked for 15 minutes. Politely inform the caller and offer generic EMI or SIP "
+                "calculators or an RM callback."
+            )
+            return
+
+        if locked_until is not None and locked_until <= now_utc:
+            await repo.reset_failed_pin_attempts(customer_id)
+
+        if not verify_pin(pin, auth_state.get("pin_hash") or ""):
+            attempt_res = await repo.record_failed_pin_attempt(customer_id)
+            if attempt_res["locked"]:
+                pin_status = "LOCKED"
+                audit_msg = (
+                    "[AUTH] Account locked for 15 minutes after 3 consecutive invalid "
+                    "keypad PIN attempts (LOCKOUT_TRIGGERED)."
+                )
+                llm_msg = (
+                    "[SYSTEM_AUTH_NOTICE] Caller entered 3 consecutive invalid PINs and the "
+                    "account is now locked for 15 minutes. Politely inform the caller and offer "
+                    "generic EMI or SIP calculators or an RM callback."
+                )
+            else:
+                pin_status = "INVALID_PIN"
+                rem = attempt_res["attempts_remaining"]
+                audit_msg = (
+                    f"[AUTH] Invalid keypad PIN attempt (INVALID_PIN). "
+                    f"{rem} attempts remaining."
+                )
+                llm_msg = (
+                    f"[SYSTEM_AUTH_NOTICE] Caller entered an incorrect PIN on the secure keypad. "
+                    f"{rem} attempts remaining. Politely ask them to try again on the keypad."
+                )
+
+            await log_system_security_event(audit_msg, compliance_status="AUTH_BLOCKED")
+            await safe_send_json(
+                {
+                    "type": "pin_result",
+                    "status": pin_status,
+                    "attempts_remaining": attempt_res["attempts_remaining"],
+                    "locked_until": attempt_res["locked_until"],
+                    "kyc_status": auth_state["kyc_status"],
+                    "full_name": auth_state["full_name"],
+                }
+            )
+            send_llm_system_notice(llm_msg)
+            return
+
+        await repo.reset_failed_pin_attempts(customer_id)
+        update_session_auth_state(
+            session_id,
+            verified_customer_id=customer_id,
+            verified_phone=str(pending_phone),
+            pending_auth_phone=None,
+            pending_auth_customer_id=None,
+            auth_cleared=True,
+        )
+        await sync_adk_session_state(
+            {
+                "verified_customer_id": customer_id,
+                "verified_phone": str(pending_phone),
+                "pending_auth_phone": None,
+                "pending_auth_customer_id": None,
+            }
+        )
+
+        profile = await repo.get_customer_by_id(customer_id)
+        kyc_status = profile["kyc_status"] if profile else auth_state["kyc_status"]
+        full_name = profile["full_name"] if profile else auth_state["full_name"]
+
+        await log_system_security_event(
+            "[AUTH] Caller authenticated via secure DTMF keypad (PIN_VERIFIED).",
+            compliance_status="COMPLIANT",
+        )
+        await safe_send_json(
+            {
+                "type": "pin_result",
+                "status": "VERIFIED",
+                "attempts_remaining": 3,
+                "locked_until": None,
+                "kyc_status": kyc_status,
+                "full_name": full_name,
+            }
+        )
+
+        if profile and kyc_status == "VERIFIED":
+            llm_msg = (
+                f"[SYSTEM_AUTH_NOTICE] Caller {full_name} authenticated via secure keypad "
+                f"(PIN_VERIFIED). KYC status is VERIFIED. You may now share "
+                f"existing_sip_inr={profile['existing_sip_inr']} and "
+                f"preapproved_loan_inr={profile['preapproved_loan_inr']}."
+            )
+        else:
+            llm_msg = (
+                f"[SYSTEM_AUTH_NOTICE] Caller {full_name} authenticated via secure keypad "
+                f"(PIN_VERIFIED), but KYC status is {kyc_status}. Withhold personalized loan "
+                "or SIP limits, explain pending KYC status, and offer generic calculators or "
+                "an RM callback."
+            )
+        send_llm_system_notice(llm_msg)
+
+    async def handle_dtmf_cancel() -> None:
+        update_session_auth_state(
+            session_id,
+            pending_auth_phone=None,
+            pending_auth_customer_id=None,
+            auth_cleared=True,
+        )
+        await sync_adk_session_state(
+            {"pending_auth_phone": None, "pending_auth_customer_id": None}
+        )
+        await log_system_security_event(
+            "[AUTH] Caller cancelled keypad PIN verification (PIN_CANCELLED).",
+            compliance_status="COMPLIANT",
+        )
+        await safe_send_json(
+            {
+                "type": "pin_result",
+                "status": "CANCELLED",
+                "attempts_remaining": None,
+                "locked_until": None,
+                "kyc_status": None,
+                "full_name": None,
+            }
+        )
+        send_llm_system_notice(
+            "[SYSTEM_AUTH_NOTICE] Caller cancelled secure keypad PIN entry. Offer generic EMI "
+            "or SIP calculators or an RM callback without personalized limits."
+        )
 
     async def flush_turn_buffers(is_barge_in: bool, ttfa_ms: int | None) -> None:
         nonlocal pending_client_ttfa_ms, pending_barge_in_flush_ms
@@ -254,6 +520,10 @@ async def call_websocket(websocket: WebSocket, session_id: str) -> None:
                 ctrl_type = control.get("type")
                 if ctrl_type == "mute":
                     muted = bool(control.get("muted", False))
+                elif ctrl_type == "dtmf_pin":
+                    await handle_dtmf_pin(control.get("pin"))
+                elif ctrl_type == "dtmf_cancel":
+                    await handle_dtmf_cancel()
                 elif ctrl_type == "client_metrics":
                     c_ttfa = _to_optional_int(control.get("client_ttfa_ms"))
                     b_flush = _to_optional_int(control.get("barge_in_flush_ms"))
@@ -291,7 +561,7 @@ async def call_websocket(websocket: WebSocket, session_id: str) -> None:
 
             if hasattr(event, "get_function_responses"):
                 for fn_resp in event.get_function_responses() or []:
-                    _record_tool_response(fn_resp)
+                    await handle_tool_response(fn_resp)
 
             input_tx = getattr(event, "input_transcription", None)
             if input_tx and _append_transcription(user_transcript_buf, input_tx):
@@ -311,7 +581,7 @@ async def call_websocket(websocket: WebSocket, session_id: str) -> None:
 
                     part_fn_resp = getattr(part, "function_response", None)
                     if part_fn_resp:
-                        _record_tool_response(part_fn_resp)
+                        await handle_tool_response(part_fn_resp)
 
                     inline_data = getattr(part, "inline_data", None)
                     if inline_data and getattr(inline_data, "data", None):
@@ -376,6 +646,7 @@ async def call_websocket(websocket: WebSocket, session_id: str) -> None:
                 task.cancel()
         await asyncio.gather(upstream_task, downstream_task, return_exceptions=True)
         live_request_queue.close()
+        clear_session_auth_state(session_id)
         await repo.finalize_session(session_id)
         await safe_send_json({"type": "status", "state": "ended"})
 

@@ -1,8 +1,16 @@
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import time
 from typing import Any
 
+from google.adk.tools import ToolContext
+
+from compliance.auth import (
+    mask_phone,
+    sync_tool_context_auth_state,
+    update_session_auth_state,
+)
 from compliance.pii_redactor import redact_pii
 from db.repository import repo
 
@@ -16,45 +24,114 @@ def _elapsed_ms(start_ts: float) -> int:
     return max(0, int((time.perf_counter() - start_ts) * 1000))
 
 
-async def verify_customer_kyc(phone: str) -> dict[str, Any]:
-    """Normalize caller phone to last 10 digits and enforce KYC status gating."""
-    start_ts = time.perf_counter()
-    digits = "".join(ch for ch in phone if ch.isdigit())
+def normalize_phone(phone: str) -> str:
+    """Normalize a phone string to its trailing 10 digits, or empty string if shorter."""
+    digits = "".join(ch for ch in str(phone) if ch.isdigit())
     if len(digits) < 10:
+        return ""
+    return digits[-10:]
+
+
+async def verify_customer_kyc(phone: str, tool_context: ToolContext) -> dict[str, Any]:
+    """Enforce DTMF PIN auth and session-bound KYC lookup without exposing PINs."""
+    start_ts = time.perf_counter()
+    session_id = sync_tool_context_auth_state(tool_context)
+
+    normalized_phone = normalize_phone(phone)
+    if not normalized_phone:
         return {
             "status": "NOT_FOUND",
             "message": "No customer record found.",
             "tool_latency_ms": _elapsed_ms(start_ts),
         }
 
-    normalized_phone = digits[-10:]
-    customer = await repo.get_customer_by_phone(normalized_phone)
-    if customer is None:
-        return {
-            "status": "NOT_FOUND",
-            "message": "No customer record found.",
-            "tool_latency_ms": _elapsed_ms(start_ts),
-        }
+    verified_cid = tool_context.state.get("verified_customer_id")
+    verified_phone = tool_context.state.get("verified_phone")
 
-    if customer["kyc_status"] != "VERIFIED":
+    if verified_cid is not None:
+        if verified_phone != normalized_phone:
+            return {
+                "status": "ACCESS_DENIED_CROSS_USER",
+                "message": (
+                    "This session is already verified for another customer. "
+                    "Cross-account access is blocked."
+                ),
+                "tool_latency_ms": _elapsed_ms(start_ts),
+            }
+
+        customer = await repo.get_customer_by_id(int(verified_cid))
+        if customer is None:
+            return {
+                "status": "NOT_FOUND",
+                "message": "No customer record found.",
+                "tool_latency_ms": _elapsed_ms(start_ts),
+            }
+
+        if customer["kyc_status"] != "VERIFIED":
+            return {
+                "status": customer["kyc_status"],
+                "customer_id": customer["customer_id"],
+                "full_name": customer["full_name"],
+                "restricted": True,
+                "tool_latency_ms": _elapsed_ms(start_ts),
+            }
+
         return {
-            "status": customer["kyc_status"],
+            "status": "VERIFIED",
             "customer_id": customer["customer_id"],
             "full_name": customer["full_name"],
-            "restricted": True,
+            "phone": customer["phone"],
+            "pan_last4": customer["pan_last4"],
+            "credit_score": customer["credit_score"],
+            "existing_sip_inr": customer["existing_sip_inr"],
+            "preapproved_loan_inr": customer["preapproved_loan_inr"],
+            "restricted": False,
             "tool_latency_ms": _elapsed_ms(start_ts),
         }
 
+    auth_state = await repo.get_customer_auth_state(normalized_phone)
+    if auth_state is None:
+        return {
+            "status": "NOT_FOUND",
+            "message": "No customer record found.",
+            "tool_latency_ms": _elapsed_ms(start_ts),
+        }
+
+    locked_until = auth_state.get("locked_until")
+    failed_attempts = int(auth_state.get("failed_auth_attempts", 0))
+    if locked_until is not None:
+        if locked_until > datetime.now(timezone.utc):
+            return {
+                "status": "ACCOUNT_LOCKED",
+                "locked_until": locked_until.isoformat(),
+                "message": (
+                    "Account temporarily locked due to failed PIN attempts. "
+                    "Offer generic calculators or an RM callback."
+                ),
+                "tool_latency_ms": _elapsed_ms(start_ts),
+            }
+        await repo.reset_failed_pin_attempts(int(auth_state["customer_id"]))
+        failed_attempts = 0
+
+    tool_context.state["pending_auth_phone"] = normalized_phone
+    tool_context.state["pending_auth_customer_id"] = int(auth_state["customer_id"])
+    if session_id:
+        update_session_auth_state(
+            session_id,
+            pending_auth_phone=normalized_phone,
+            pending_auth_customer_id=int(auth_state["customer_id"]),
+            auth_cleared=None,
+        )
+
     return {
-        "status": "VERIFIED",
-        "customer_id": customer["customer_id"],
-        "full_name": customer["full_name"],
-        "phone": customer["phone"],
-        "pan_last4": customer["pan_last4"],
-        "credit_score": customer["credit_score"],
-        "existing_sip_inr": customer["existing_sip_inr"],
-        "preapproved_loan_inr": customer["preapproved_loan_inr"],
-        "restricted": False,
+        "status": "PIN_REQUIRED",
+        "masked_phone": mask_phone(normalized_phone),
+        "full_name": auth_state["full_name"],
+        "attempts_remaining": max(0, 3 - failed_attempts),
+        "message": (
+            "Ask the caller to enter their 4-digit PIN using the on-screen secure keypad. "
+            "Tell them NOT to speak the PIN aloud."
+        ),
         "tool_latency_ms": _elapsed_ms(start_ts),
     }
 
@@ -113,10 +190,27 @@ async def calculate_sip_or_loan_plan(
 
 
 async def book_rm_callback(
-    customer_id: int | None, topic: str, preferred_slot: str, notes: str
+    customer_id: int | None,
+    topic: str,
+    preferred_slot: str,
+    notes: str,
+    tool_context: ToolContext,
 ) -> dict[str, Any]:
-    """Redact PII from callback notes and topic before persisting to PostgreSQL."""
+    """Enforce session-bound customer_id and redact PII before saving RM callback."""
     start_ts = time.perf_counter()
+    sync_tool_context_auth_state(tool_context)
+
+    verified_cid = tool_context.state.get("verified_customer_id")
+    if verified_cid is not None and customer_id is not None and int(customer_id) != int(verified_cid):
+        return {
+            "status": "ACCESS_DENIED_CROSS_USER",
+            "message": (
+                "This session is already verified for another customer. "
+                "Cross-account callback booking is blocked."
+            ),
+            "tool_latency_ms": _elapsed_ms(start_ts),
+        }
+
     redacted_notes = redact_pii(notes).redacted_text
     redacted_topic = redact_pii(topic).redacted_text
     callback_id = await repo.insert_callback(

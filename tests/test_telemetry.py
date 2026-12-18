@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 import os
+from typing import Any
 import uuid
 
 import pytest
@@ -19,6 +21,17 @@ DEFAULT_DSN = os.getenv(
 )
 
 
+@dataclass
+class _FakeSession:
+    id: str = "test_tel_session"
+
+
+@dataclass
+class _FakeToolContext:
+    state: dict[str, Any] = field(default_factory=dict)
+    session: _FakeSession = field(default_factory=_FakeSession)
+
+
 @pytest_asyncio.fixture
 async def db_connection():
     await repo.connect(DEFAULT_DSN)
@@ -28,7 +41,10 @@ async def db_connection():
 
 @pytest.mark.asyncio
 async def test_tools_include_tool_latency_ms(db_connection) -> None:
-    kyc_res = await verify_customer_kyc("9820112233")
+    ctx = _FakeToolContext(
+        state={"verified_customer_id": 1, "verified_phone": "9820112233"}
+    )
+    kyc_res = await verify_customer_kyc("9820112233", ctx)
     assert isinstance(kyc_res["tool_latency_ms"], int)
     assert kyc_res["tool_latency_ms"] >= 0
 
@@ -41,6 +57,7 @@ async def test_tools_include_tool_latency_ms(db_connection) -> None:
         topic="Telemetry latency check",
         preferred_slot="Tomorrow 4:00 PM",
         notes="Clean callback note",
+        tool_context=ctx,
     )
     assert isinstance(cb_res["tool_latency_ms"], int)
     assert cb_res["tool_latency_ms"] >= 0

@@ -42,3 +42,14 @@ Execute strictly in slice order. Do NOT start Slice N+1 until Slice N passes its
   - Track session start/finalize lifecycle, capture `tool_latency_ms` from tool responses, persist `server_ttfa_ms`, and handle upstream `{"type": "client_metrics", ...}` frames.
 - [x] **T4.3 — Browser Client-Perceived TTFA, Barge-In Flush Timing & Cortex-Lite Bar (`frontend/pcm-processor.js`, `frontend/app.js`, `frontend/index.html`)**
   - Track browser speech-end to playback-schedule latency (`client_ttfa_ms`) and buffer flush duration (`barge_in_flush_ms`), send `client_metrics` over WebSocket, and display `P50 / P95 TTFA (ms)` in the Cortex-Lite Summary Bar and per-turn telemetry pills.
+
+## Slice 5: DTMF PIN Auth, Hard Lockout & Session Binding
+- [x] **T5.1 — Scrypt PIN Helper & PostgreSQL Auth Migration (`compliance/auth.py`, `db/init.sql`, `db/repository.py`)**
+  - Implement `validate_pin_format`, `hash_pin`, `verify_pin`, and `mask_phone` in `compliance/auth.py`.
+  - Add `pin_hash`, `failed_auth_attempts`, `locked_until` to `customers` and `'AUTH_BLOCKED'` to `call_audit_logs.compliance_status`, plus idempotent startup migrations and demo PIN backfill in `DatabaseRepository.connect()`.
+  - Implement `get_customer_auth_state`, `record_failed_pin_attempt`, `reset_failed_pin_attempts`, and `get_customer_by_id`.
+- [x] **T5.2 — Session-Bound ADK Gating, `before_tool_callback` & WebSocket DTMF Handler (`agent/tools.py`, `agent/prompts.py`, `agent/voice_agent.py`, `server/main.py`)**
+  - Update `verify_customer_kyc` and `book_rm_callback` with `ToolContext` session-state gating, register `enforce_session_auth` as `before_tool_callback`, and update `SYSTEM_PROMPT` for keypad PIN entry.
+  - Handle `{"type": "dtmf_pin", ...}` and `{"type": "dtmf_cancel"}` in `server/main.py` without exposing digits to the LLM or logs, emitting `request_pin`, `pin_result`, and `AUTH_BLOCKED` audit rows.
+- [x] **T5.3 — Simulated DTMF Keypad UI & Auth Verification Tests (`frontend/index.html`, `frontend/app.js`, `tests/test_auth.py`)**
+  - Add simulated DTMF 4-digit keypad UI with local Web Audio dual-tone beeps, demo PIN hints on caller cards, `AUTH_BLOCKED` badge styling, and update/add `tests/test_tools.py` and `tests/test_auth.py`.

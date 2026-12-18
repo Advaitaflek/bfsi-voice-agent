@@ -11,11 +11,41 @@ const els = {
   btnStart: document.getElementById("btn-start"),
   btnMute: document.getElementById("btn-mute"),
   btnEnd: document.getElementById("btn-end"),
+  authShield: document.getElementById("auth-shield"),
+  authShieldText: document.getElementById("auth-shield-text"),
+  authShieldBadge: document.getElementById("auth-shield-badge"),
+  dtmfKeypad: document.getElementById("dtmf-keypad"),
+  dtmfCallerName: document.getElementById("dtmf-caller-name"),
+  dtmfMaskedPhone: document.getElementById("dtmf-masked-phone"),
+  dtmfAttempts: document.getElementById("dtmf-attempts"),
+  dtmfFeedback: document.getElementById("dtmf-feedback"),
+  dtmfGrid: document.getElementById("dtmf-grid"),
+  btnDtmfCancel: document.getElementById("btn-dtmf-cancel"),
+  pinDots: [
+    document.getElementById("pin-dot-0"),
+    document.getElementById("pin-dot-1"),
+    document.getElementById("pin-dot-2"),
+    document.getElementById("pin-dot-3"),
+  ],
   auditStream: document.getElementById("audit-stream"),
   callbacksList: document.getElementById("callbacks-list"),
 };
 
 const SPEECH_RMS_THRESHOLD = 500;
+const DTMF_FREQS = {
+  "1": [697, 1209],
+  "2": [697, 1336],
+  "3": [697, 1477],
+  "4": [770, 1209],
+  "5": [770, 1336],
+  "6": [770, 1477],
+  "7": [852, 1209],
+  "8": [852, 1336],
+  "9": [852, 1477],
+  clear: [941, 1209],
+  "0": [941, 1336],
+  backspace: [941, 1477],
+};
 
 let ws = null;
 let sessionId = null;
@@ -32,6 +62,8 @@ let interruptFlashTimer = null;
 let lastUserSpeechEndMs = null;
 let clientTtfaRecorded = false;
 let agentCurrentlySpeaking = false;
+let currentPin = "";
+let pinSubmitInFlight = false;
 const activeSources = new Set();
 
 function setStatus(state) {
@@ -67,6 +99,127 @@ function setControlsActive(active) {
     isMuted = false;
     els.btnMute.textContent = "Mute Mic";
     els.btnMute.classList.remove("is-muted");
+  }
+}
+
+function renderPinDots() {
+  for (let i = 0; i < els.pinDots.length; i++) {
+    els.pinDots[i].classList.toggle("is-filled", i < currentPin.length);
+  }
+}
+
+function playDtmfTone(key) {
+  const pair = DTMF_FREQS[key];
+  if (!pair || !playbackCtx) {
+    return;
+  }
+  try {
+    const now = playbackCtx.currentTime;
+    const duration = 0.085;
+    const gain = playbackCtx.createGain();
+    gain.gain.setValueAtTime(0.05, now);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + duration);
+    gain.connect(playbackCtx.destination);
+
+    for (const freq of pair) {
+      const osc = playbackCtx.createOscillator();
+      osc.type = "sine";
+      osc.frequency.setValueAtTime(freq, now);
+      osc.connect(gain);
+      osc.start(now);
+      osc.stop(now + duration);
+    }
+  } catch (_) {
+    // Ignore audio context errors when playing local DTMF tone
+  }
+}
+
+function setKeypadKeysDisabled(disabled) {
+  const buttons = els.dtmfGrid.querySelectorAll("button");
+  for (const btn of buttons) {
+    btn.disabled = disabled;
+  }
+}
+
+function openPinKeypad(msg) {
+  currentPin = "";
+  pinSubmitInFlight = false;
+  renderPinDots();
+  setKeypadKeysDisabled(false);
+  els.dtmfCallerName.textContent = msg.full_name || "Customer";
+  els.dtmfMaskedPhone.textContent = msg.masked_phone || "******";
+  const rem = msg.attempts_remaining ?? 3;
+  els.dtmfAttempts.textContent = `${rem} attempt${rem === 1 ? "" : "s"} left`;
+  els.dtmfFeedback.textContent = "Enter 4-digit PIN (never speak PIN aloud)";
+  els.dtmfFeedback.className = "dtmf-feedback";
+  els.dtmfKeypad.classList.remove("shake");
+  els.dtmfKeypad.hidden = false;
+}
+
+function closePinKeypad() {
+  currentPin = "";
+  pinSubmitInFlight = false;
+  renderPinDots();
+  els.dtmfKeypad.classList.remove("shake");
+  els.dtmfKeypad.hidden = true;
+}
+
+function showAuthShield(mode, text, badge) {
+  els.authShield.className = `auth-shield ${mode}`;
+  els.authShieldText.textContent = text;
+  els.authShieldBadge.textContent = badge || "";
+  els.authShield.hidden = false;
+}
+
+function hideAuthShield() {
+  els.authShield.hidden = true;
+}
+
+function handlePinResult(msg) {
+  pinSubmitInFlight = false;
+  const status = msg.status;
+
+  if (status === "VERIFIED") {
+    closePinKeypad();
+    showAuthShield(
+      "shield-verified",
+      `Session Verified (${msg.full_name || "Customer"})`,
+      msg.kyc_status || "VERIFIED"
+    );
+    return;
+  }
+
+  if (status === "INVALID_PIN") {
+    currentPin = "";
+    renderPinDots();
+    setKeypadKeysDisabled(false);
+    const rem = msg.attempts_remaining;
+    if (rem !== null && rem !== undefined) {
+      els.dtmfAttempts.textContent = `${rem} attempt${rem === 1 ? "" : "s"} left`;
+      els.dtmfFeedback.textContent = `Incorrect PIN. ${rem} attempt${rem === 1 ? "" : "s"} remaining.`;
+    } else {
+      els.dtmfFeedback.textContent = "Invalid PIN. Please try again.";
+    }
+    els.dtmfFeedback.className = "dtmf-feedback feedback-warn";
+    els.dtmfKeypad.classList.remove("shake");
+    void els.dtmfKeypad.offsetWidth;
+    els.dtmfKeypad.classList.add("shake");
+    return;
+  }
+
+  if (status === "LOCKED") {
+    currentPin = "";
+    renderPinDots();
+    setKeypadKeysDisabled(true);
+    els.dtmfAttempts.textContent = "0 attempts left";
+    els.dtmfFeedback.textContent = "Account locked for 15 minutes due to 3 failed attempts.";
+    els.dtmfFeedback.className = "dtmf-feedback feedback-lock";
+    showAuthShield("shield-locked", "Account Locked (15m)", "LOCKED");
+    return;
+  }
+
+  if (status === "CANCELLED") {
+    closePinKeypad();
   }
 }
 
@@ -144,6 +297,7 @@ async function cleanupAudio() {
     interruptFlashTimer = null;
   }
 
+  closePinKeypad();
   flushPlayback();
 
   if (workletNode) {
@@ -194,6 +348,9 @@ async function cleanupAudio() {
 function complianceClass(status) {
   if (status === "VIOLATION_GUARANTEED_RETURN") {
     return "badge-violation";
+  }
+  if (status === "AUTH_BLOCKED") {
+    return "badge-auth-blocked";
   }
   if (status === "PII_MASKED") {
     return "badge-masked";
@@ -388,6 +545,8 @@ async function startCall() {
   sessionId = `sess_${Date.now()}`;
   els.sessionIdLabel.textContent = sessionId;
   updateTtfaBadge(null);
+  hideAuthShield();
+  closePinKeypad();
   isMuted = false;
   lastUserSpeechEndMs = null;
   clientTtfaRecorded = false;
@@ -487,6 +646,10 @@ async function startCall() {
         }, 700);
       } else if (msg.type === "metrics") {
         updateTtfaBadge(msg.ttfa_ms);
+      } else if (msg.type === "request_pin") {
+        openPinKeypad(msg);
+      } else if (msg.type === "pin_result") {
+        handlePinResult(msg);
       } else if (msg.type === "audit_update" && msg.log) {
         appendAuditLog(msg.log);
         await Promise.all([refreshSummary(), refreshSessionAudit(sessionId)]);
@@ -543,6 +706,55 @@ async function endCall() {
   setStatus("ended");
   await Promise.all([refreshSummary(), refreshSessionAudit(sessionId)]);
 }
+
+els.dtmfGrid.addEventListener("click", (event) => {
+  const btn = event.target.closest("button");
+  if (!btn || btn.disabled || pinSubmitInFlight) {
+    return;
+  }
+
+  const digit = btn.dataset.digit;
+  const action = btn.dataset.action;
+
+  if (action === "clear") {
+    playDtmfTone("clear");
+    currentPin = "";
+    renderPinDots();
+    return;
+  }
+
+  if (action === "backspace") {
+    playDtmfTone("backspace");
+    currentPin = currentPin.slice(0, -1);
+    renderPinDots();
+    return;
+  }
+
+  if (digit !== undefined && currentPin.length < 4) {
+    playDtmfTone(digit);
+    currentPin += digit;
+    renderPinDots();
+
+    if (currentPin.length === 4) {
+      const submittedPin = currentPin;
+      currentPin = "";
+      pinSubmitInFlight = true;
+      setKeypadKeysDisabled(true);
+      els.dtmfFeedback.textContent = "Verifying PIN...";
+      els.dtmfFeedback.className = "dtmf-feedback";
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: "dtmf_pin", pin: submittedPin }));
+      }
+    }
+  }
+});
+
+els.btnDtmfCancel.addEventListener("click", () => {
+  closePinKeypad();
+  if (ws && ws.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify({ type: "dtmf_cancel" }));
+  }
+});
 
 els.btnStart.addEventListener("click", startCall);
 els.btnMute.addEventListener("click", toggleMute);
