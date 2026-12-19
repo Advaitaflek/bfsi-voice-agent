@@ -76,6 +76,25 @@ def mask_phone(phone: str) -> str:
     return f"******{digits[-4:]}"
 
 
+def parse_customer_id(raw_value: Any) -> tuple[bool, int | None]:
+    """Safely parse customer_id, rejecting booleans, floats, and non-numeric strings."""
+    if raw_value is None:
+        return True, None
+    if isinstance(raw_value, (bool, float)):
+        return False, None
+    if isinstance(raw_value, int):
+        return True, raw_value
+    if isinstance(raw_value, str):
+        stripped = raw_value.strip()
+        if not stripped:
+            return True, None
+        try:
+            return True, int(stripped)
+        except ValueError:
+            return False, None
+    return False, None
+
+
 def get_session_auth_state(session_id: str) -> dict[str, Any]:
     """Return the mutable server-side auth dict for an active session."""
     return _SESSION_AUTH_STORE.setdefault(session_id, {})

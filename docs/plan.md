@@ -32,10 +32,13 @@ CREATE TABLE IF NOT EXISTS customers (
 
 CREATE TABLE IF NOT EXISTS callbacks (
     callback_id SERIAL PRIMARY KEY,
+    session_id VARCHAR(64),
     customer_id INT REFERENCES customers(customer_id) ON DELETE SET NULL,
     topic VARCHAR(120) NOT NULL,
     preferred_slot VARCHAR(60) NOT NULL,
     redacted_notes TEXT NOT NULL,
+    status VARCHAR(20) NOT NULL DEFAULT 'SCHEDULED' CHECK (status IN ('SCHEDULED', 'CANCELLED')),
+    cancelled_at TIMESTAMPTZ,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
@@ -64,6 +67,7 @@ CREATE TABLE IF NOT EXISTS call_audit_logs (
     client_ttfa_ms INT,
     tool_latency_ms INT,
     barge_in_flush_ms INT,
+    turn_id INT,
     is_barge_in BOOLEAN NOT NULL DEFAULT FALSE,
     tool_called VARCHAR(64),
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
@@ -81,27 +85,32 @@ ON CONFLICT (phone) DO NOTHING;
 
 ## 3. WebSocket & REST Interface Contracts (`server/main.py`)
 
-### 3.1 WebSocket Endpoint: `WS /ws/call/{session_id}`
+### 3.1 WebSocket Endpoint: `WS /ws/call/{session_id}?token=<session_token>`
 - **Upstream (Client -> Server):**
   - Binary Frame (`bytes`): Raw 16 kHz, 16-bit signed little-endian mono PCM (`audio/pcm;rate=16000`). Ignored if server-side mute flag is active.
   - Text Frame (JSON):
     - `{"type": "mute", "muted": true | false}` (REQ-AUD-03)
-    - `{"type": "client_metrics", "client_ttfa_ms": int | null, "barge_in_flush_ms": int | null}` (REQ-TEL-02)
+    - `{"type": "client_metrics", "turn_id": int | null, "client_ttfa_ms": int | null, "barge_in_flush_ms": int | null}` (REQ-TEL-02, REQ-TEL-04)
     - `{"type": "dtmf_pin", "pin": "1234"}` (REQ-AUTH-01: verified directly by FastAPI, never forwarded to LLM)
     - `{"type": "dtmf_cancel"}` (REQ-AUTH-01)
+    - `{"type": "callback_confirm", "confirmation_id": str, "decision": "confirm" | "cancel"}` (REQ-HITL-02)
     - `{"type": "end_call"}` (closes session cleanly)
 - **Downstream (Server -> Client):**
   - Binary Frame (`bytes`): Raw 24 kHz, 16-bit signed little-endian mono PCM audio from Gemini Live.
   - Text Frame (JSON):
     - `{"type": "status", "state": "listening" | "speaking" | "interrupted" | "ended"}`
-    - `{"type": "interrupted"}` (REQ-AUD-02: instructs browser to drop queued playback audio immediately)
-    - `{"type": "metrics", "ttfa_ms": 540}` (NFR-LAT-01)
-    - `{"type": "audit_update", "log": { ...CallAuditLogDict... }}` (REQ-UI-01)
+    - `{"type": "turn_start", "turn_id": int}` (REQ-TEL-04)
+    - `{"type": "interrupted", "turn_id": int | null}` (REQ-AUD-02: instructs browser to drop queued playback audio immediately)
+    - `{"type": "metrics", "turn_id": int, "ttfa_ms": 540}` (NFR-LAT-01)
+    - `{"type": "audit_update", "log": { ...CallAuditLogDict including turn_id... }}` (REQ-UI-01, REQ-TEL-04)
     - `{"type": "request_pin", "masked_phone": "******2233", "full_name": "...", "attempts_remaining": 3}` (REQ-AUTH-01)
-    - `{"type": "pin_result", "status": "VERIFIED" | "INVALID_PIN" | "LOCKED" | "CANCELLED", "attempts_remaining": int | null, "locked_until": str | null, "kyc_status": str | null, "full_name": str | null}` (REQ-AUTH-01, REQ-AUTH-03)
+    - `{"type": "pin_result", "status": "VERIFIED" | "INVALID_PIN" | "LOCKED" | "CANCELLED" | "RATE_LIMITED", "attempts_remaining": int | null, "locked_until": str | null, "kyc_status": str | null, "full_name": str | null}` (REQ-AUTH-01, REQ-AUTH-03, REQ-SEC-03)
+    - `{"type": "confirm_callback", "confirmation_id": str, "topic": str, "preferred_slot": str, "verification_state": "VERIFIED" | "UNVERIFIED", "expires_in_sec": 120}` (REQ-HITL-01)
+    - `{"type": "callback_confirm_result", "status": "BOOKED" | "CANCELLED" | "EXPIRED" | "INVALID" | "ERROR", "callback_id": int | null, "deduplicated": bool | null}` (REQ-HITL-02)
 
 ### 3.2 REST Endpoints
-- `GET /api/audit/{session_id}` -> returns `{"session_id": str, "logs": [...], "callbacks": [...]}`
+- `POST /api/session` -> mints single-use `{"session_id": str, "session_token": str}` (REQ-SEC-01)
+- `GET /api/audit/{session_id}` (requires `X-Session-Token` header or `?token=` query param) -> returns `{"session_id": str, "logs": [...], "callbacks": [...]}` scoped to `session_id` (REQ-SEC-01, REQ-SEC-02)
 - `GET /api/metrics/summary` -> returns `{"total_sessions": int, "avg_ttfa_ms": int, "p50_ttfa_ms": int, "p95_ttfa_ms": int, "total_barge_ins": int, "compliance_pass_rate": float}` (REQ-UI-02, REQ-TEL-03; defensive `'AUTH_BLOCKED'` rows count as guardrail passes in `compliance_pass_rate`, not agent violations)
 
 ## 4. Python Module & Function Contracts
@@ -157,8 +166,16 @@ class DatabaseRepository:
     ) -> dict: ...
     async def reset_failed_pin_attempts(self, customer_id: int) -> None: ...
     async def insert_callback(
-        self, customer_id: int | None, topic: str, preferred_slot: str, redacted_notes: str
-    ) -> int: ...
+        self,
+        customer_id: int | None,
+        topic: str,
+        preferred_slot: str,
+        redacted_notes: str,
+        session_id: str | None = None,
+    ) -> tuple[int, bool]: ...
+    async def cancel_callback(
+        self, callback_id: int, session_id: str
+    ) -> dict | None: ...
     async def insert_audit_log(
         self,
         session_id: str,
@@ -173,6 +190,7 @@ class DatabaseRepository:
         client_ttfa_ms: int | None = None,
         tool_latency_ms: int | None = None,
         barge_in_flush_ms: int | None = None,
+        turn_id: int | None = None,
     ) -> dict: ...
     async def upsert_session_start(self, session_id: str) -> None: ...
     async def finalize_session(self, session_id: str) -> dict | None: ...
@@ -181,13 +199,16 @@ class DatabaseRepository:
         session_id: str,
         client_ttfa_ms: int | None = None,
         barge_in_flush_ms: int | None = None,
+        turn_id: int | None = None,
     ) -> dict | None: ...
     async def get_session_audit(self, session_id: str) -> dict: ...
     async def get_cortex_summary(self) -> dict: ...
 ```
 
-### 4.4 `agent/tools.py`
-All three tools measure wall-clock execution duration via `time.perf_counter()` and include `"tool_latency_ms": elapsed_ms` in their returned dictionary (`REQ-TEL-02`).
+### 4.4 `agent/hitl.py` & `agent/tools.py`
+`agent/hitl.py` manages single-use session-scoped pending callbacks (`stage_pending_callback`, `peek_pending_callback`, `consume_pending_callback`, `clear_pending_callback`) with a 120-second TTL, atomic pop-on-use, overwrite on re-stage, and disconnect cleanup.
+
+All deterministic tools measure wall-clock execution duration via `time.perf_counter()` and include `"tool_latency_ms": elapsed_ms` in their returned dictionary (`REQ-TEL-02`).
 
 ```python
 async def verify_customer_kyc(phone: str, tool_context: ToolContext) -> dict:
@@ -212,10 +233,17 @@ async def book_rm_callback(
     customer_id: int | None, topic: str, preferred_slot: str, notes: str, tool_context: ToolContext | None = None
 ) -> dict:
     """
-    Runs redact_pii(notes) first, then enforces session-bound authorization independently:
+    Runs redact_pii() across topic/preferred_slot/notes, enforces session-bound authorization independently:
     - Unauthenticated (no verified_customer_id): forces customer_id = None, prepends '[UNVERIFIED] ' once to redacted_notes, sets verification_state = 'UNVERIFIED'.
-    - Authenticated: rejects mismatched non-null customer_id != verified_customer_id with ACCESS_DENIED_CROSS_USER; otherwise persists with verified_customer_id and verification_state = 'VERIFIED'.
-    Returns {"status": "BOOKED", "callback_id": callback_id, "preferred_slot": preferred_slot, "verification_state": ..., "tool_latency_ms": ...}.
+    - Authenticated: rejects mismatched non-null customer_id != verified_customer_id with ACCESS_DENIED_CROSS_USER; otherwise uses verified_customer_id and verification_state = 'VERIFIED'.
+    Stages pending confirmation via stage_pending_callback(session_id, ...) with zero DB writes and returns:
+    {"status": "CONFIRMATION_REQUIRED", "confirmation_id": ..., "topic": ..., "preferred_slot": ..., "verification_state": ..., "expires_in_sec": 120, "tool_latency_ms": ...}.
+    """
+
+async def cancel_rm_callback(callback_id: int, tool_context: ToolContext | None = None) -> dict:
+    """
+    Safely parses callback_id (rejecting bool/non-int), scopes soft-cancel to tool_context.state['session_id']
+    via repo.cancel_callback(callback_id, session_id), and returns CANCELLED only after Postgres updates the row.
     """
 ```
 

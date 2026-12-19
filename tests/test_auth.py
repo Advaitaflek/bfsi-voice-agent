@@ -5,13 +5,17 @@ import os
 from typing import Any
 import uuid
 
+from fastapi.testclient import TestClient
 import pytest
 import pytest_asyncio
+from starlette.websockets import WebSocketDisconnect
 
+from agent.hitl import clear_pending_callback, consume_pending_callback
 from agent.tools import book_rm_callback, verify_customer_kyc
-from agent.voice_agent import enforce_session_auth
+from agent.voice_agent import APP_NAME, enforce_session_auth, session_service
 from compliance.auth import hash_pin, mask_phone, validate_pin_format, verify_pin
 from db.repository import repo
+import server.main as server_main
 
 DEFAULT_DSN = os.getenv(
     "DATABASE_URL",
@@ -238,9 +242,22 @@ async def test_unverified_book_rm_callback_direct_forces_null_and_redacts_pii(
             notes=f"PAN {raw_pan}, call on {raw_phone}",
             tool_context=unauth_ctx,
         )
-        assert res["status"] == "BOOKED"
+        assert res["status"] == "CONFIRMATION_REQUIRED"
         assert res["verification_state"] == "UNVERIFIED"
-        callback_id = res["callback_id"]
+
+        outcome, staged = consume_pending_callback(
+            unauth_ctx.session.id, res["confirmation_id"]
+        )
+        assert outcome == "OK" and staged is not None
+        assert staged["customer_id"] is None
+
+        callback_id, _ = await db_connection.insert_callback(
+            customer_id=staged["customer_id"],
+            topic=staged["topic"],
+            preferred_slot=staged["preferred_slot"],
+            redacted_notes=staged["redacted_notes"],
+            session_id=unauth_ctx.session.id,
+        )
 
         pool = db_connection._require_pool()
         async with pool.acquire() as conn:
@@ -256,6 +273,7 @@ async def test_unverified_book_rm_callback_direct_forces_null_and_redacts_pii(
             assert "[PAN_REDACTED]" in row["redacted_notes"]
             assert "[PHONE_REDACTED]" in row["redacted_notes"]
     finally:
+        clear_pending_callback(unauth_ctx.session.id)
         if callback_id is not None:
             pool = db_connection._require_pool()
             async with pool.acquire() as conn:
@@ -295,16 +313,26 @@ async def test_before_tool_callback_mutates_unverified_callback_in_place_no_doub
         assert args["notes"] == "[UNVERIFIED] Caller wants generic EMI breakdown."
 
         # Executing tool with sanitized args also must not double-prefix
-        booked = await book_rm_callback(
+        staged_res = await book_rm_callback(
             customer_id=args["customer_id"],
             topic=args["topic"],
             preferred_slot=args["preferred_slot"],
             notes=args["notes"],
             tool_context=unauth_ctx,
         )
-        assert booked["status"] == "BOOKED"
-        assert booked["verification_state"] == "UNVERIFIED"
-        callback_id = booked["callback_id"]
+        assert staged_res["status"] == "CONFIRMATION_REQUIRED"
+        assert staged_res["verification_state"] == "UNVERIFIED"
+        outcome, staged = consume_pending_callback(
+            unauth_ctx.session.id, staged_res["confirmation_id"]
+        )
+        assert outcome == "OK" and staged is not None
+        callback_id, _ = await db_connection.insert_callback(
+            customer_id=staged["customer_id"],
+            topic=staged["topic"],
+            preferred_slot=staged["preferred_slot"],
+            redacted_notes=staged["redacted_notes"],
+            session_id=unauth_ctx.session.id,
+        )
 
         pool = db_connection._require_pool()
         async with pool.acquire() as conn:
@@ -316,6 +344,7 @@ async def test_before_tool_callback_mutates_unverified_callback_in_place_no_doub
             assert row["customer_id"] is None
             assert row["redacted_notes"] == "[UNVERIFIED] Caller wants generic EMI breakdown."
     finally:
+        clear_pending_callback(unauth_ctx.session.id)
         if callback_id is not None:
             pool = db_connection._require_pool()
             async with pool.acquire() as conn:
@@ -350,16 +379,26 @@ async def test_authenticated_book_rm_callback_binds_verified_id_and_blocks_misma
         )
         assert ok_args["customer_id"] == 1
 
-        booked = await book_rm_callback(
+        staged_res = await book_rm_callback(
             customer_id=ok_args["customer_id"],
             topic=ok_args["topic"],
             preferred_slot=ok_args["preferred_slot"],
             notes=ok_args["notes"],
             tool_context=rohan_ctx,
         )
-        assert booked["status"] == "BOOKED"
-        assert booked["verification_state"] == "VERIFIED"
-        callback_id = booked["callback_id"]
+        assert staged_res["status"] == "CONFIRMATION_REQUIRED"
+        assert staged_res["verification_state"] == "VERIFIED"
+        outcome, staged = consume_pending_callback(
+            rohan_ctx.session.id, staged_res["confirmation_id"]
+        )
+        assert outcome == "OK" and staged is not None
+        callback_id, _ = await db_connection.insert_callback(
+            customer_id=staged["customer_id"],
+            topic=staged["topic"],
+            preferred_slot=staged["preferred_slot"],
+            redacted_notes=staged["redacted_notes"],
+            session_id=rohan_ctx.session.id,
+        )
 
         async with pool.acquire() as conn:
             row = await conn.fetchrow(
@@ -371,7 +410,6 @@ async def test_authenticated_book_rm_callback_binds_verified_id_and_blocks_misma
             assert not row["redacted_notes"].startswith("[UNVERIFIED]")
 
         # Mismatched customer_id=2 must be blocked with zero DB inserts
-        before_count = await conn.fetchval("SELECT COUNT(*) FROM callbacks") if False else None
         async with pool.acquire() as conn:
             before_count = await conn.fetchval("SELECT COUNT(*) FROM callbacks")
 
@@ -394,8 +432,141 @@ async def test_authenticated_book_rm_callback_binds_verified_id_and_blocks_misma
             after_count = await conn.fetchval("SELECT COUNT(*) FROM callbacks")
             assert after_count == before_count
     finally:
+        clear_pending_callback(rohan_ctx.session.id)
         if callback_id is not None:
             async with pool.acquire() as conn:
                 await conn.execute(
                     "DELETE FROM callbacks WHERE callback_id = $1", callback_id
                 )
+
+
+class _DummyLiveRunner:
+    async def run_live(self, *, live_request_queue, **_kwargs):
+        while True:
+            req = await live_request_queue.get()
+            if getattr(req, "close", False):
+                break
+        if False:
+            yield None
+
+
+def test_session_tokens_ws_reuse_throttle_nondict_and_scoped_callbacks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(server_main, "build_runner", lambda: _DummyLiveRunner())
+
+    created_sessions: list[str] = []
+    created_callback_ids: list[int] = []
+
+    with TestClient(server_main.app) as client:
+        # 1. Mint two single-use sessions via POST /api/session
+        resp1 = client.post("/api/session")
+        assert resp1.status_code == 201
+        s1 = resp1.json()
+        sid1, tok1 = s1["session_id"], s1["session_token"]
+        created_sessions.append(sid1)
+
+        resp2 = client.post("/api/session")
+        assert resp2.status_code == 201
+        s2 = resp2.json()
+        sid2, tok2 = s2["session_id"], s2["session_token"]
+        created_sessions.append(sid2)
+
+        # 2. GET /api/audit/{session_id} requires valid X-Session-Token
+        assert client.get(f"/api/audit/{sid1}").status_code == 401
+        assert (
+            client.get(
+                f"/api/audit/{sid1}", headers={"X-Session-Token": "wrong-token"}
+            ).status_code
+            == 401
+        )
+        assert (
+            client.get(
+                f"/api/audit/{sid1}", headers={"X-Session-Token": tok2}
+            ).status_code
+            == 401
+        )
+
+        # Insert one callback for sid1 and one for sid2 directly via repo on TestClient loop
+        import asyncio
+
+        cb1_id, _ = client.portal.call(
+            repo.insert_callback, None, "Topic S1", "Slot 1", "[UNVERIFIED] S1 note", sid1
+        )
+        cb2_id, _ = client.portal.call(
+            repo.insert_callback, None, "Topic S2", "Slot 2", "[UNVERIFIED] S2 note", sid2
+        )
+        created_callback_ids.extend([cb1_id, cb2_id])
+
+        audit_s1 = client.get(
+            f"/api/audit/{sid1}", headers={"X-Session-Token": tok1}
+        )
+        assert audit_s1.status_code == 200
+        cb_ids_returned = [c["callback_id"] for c in audit_s1.json()["callbacks"]]
+        assert cb_ids_returned == [cb1_id]
+
+        # 3. WS rejects missing/bad token with 4401
+        with client.websocket_connect(f"/ws/call/{sid1}?token=bad") as ws_bad:
+            with pytest.raises(WebSocketDisconnect) as exc_info:
+                ws_bad.receive_json()
+            assert exc_info.value.code == 4401
+
+        # 4. WS valid token: survives non-dict JSON, throttles rapid dtmf_pin, cleans ADK session
+        with client.websocket_connect(f"/ws/call/{sid1}?token={tok1}") as ws_ok:
+            status_msg = ws_ok.receive_json()
+            assert status_msg == {"type": "status", "state": "listening"}
+
+            # Non-dict JSON frames must be ignored without crashing upstream
+            ws_ok.send_text("[1, 2, 3]")
+            ws_ok.send_text("null")
+            ws_ok.send_text("{bad json")
+
+            # Rapid dtmf_pin triggers RATE_LIMITED on second immediate frame
+            ws_ok.send_json({"type": "dtmf_pin", "pin": "0000"})
+            first_pin_resp = ws_ok.receive_json()
+            assert first_pin_resp["type"] == "pin_result"
+
+            ws_ok.send_json({"type": "dtmf_pin", "pin": "0000"})
+            throttled_resp = ws_ok.receive_json()
+            assert throttled_resp["type"] == "pin_result"
+            assert throttled_resp["status"] == "RATE_LIMITED"
+
+            ws_ok.send_json({"type": "end_call"})
+            end_msg = ws_ok.receive_json()
+            assert end_msg == {"type": "status", "state": "ended"}
+
+        # ADK session must have been deleted on disconnect
+        async def _get_adk():
+            return await session_service.get_session(
+                app_name=APP_NAME,
+                user_id=f"caller_{sid1}",
+                session_id=sid1,
+            )
+
+        adk_after = client.portal.call(_get_adk)
+        assert adk_after is None
+
+        # 5. Reconnecting to already-closed session_id must be rejected with 4409
+        with client.websocket_connect(f"/ws/call/{sid1}?token={tok1}") as ws_reuse:
+            with pytest.raises(WebSocketDisconnect) as exc_reuse:
+                ws_reuse.receive_json()
+            assert exc_reuse.value.code == 4409
+
+        # Cleanup test DB records inside TestClient portal before pool closes
+        async def _cleanup() -> None:
+            pool = repo._require_pool()
+            async with pool.acquire() as conn:
+                await conn.execute(
+                    "DELETE FROM callbacks WHERE callback_id = ANY($1::int[])",
+                    created_callback_ids,
+                )
+                await conn.execute(
+                    "DELETE FROM call_audit_logs WHERE session_id = ANY($1::text[])",
+                    created_sessions,
+                )
+                await conn.execute(
+                    "DELETE FROM call_sessions WHERE session_id = ANY($1::text[])",
+                    created_sessions,
+                )
+
+        client.portal.call(_cleanup)

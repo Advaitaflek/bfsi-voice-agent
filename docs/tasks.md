@@ -55,3 +55,23 @@ Execute strictly in slice order. Do NOT start Slice N+1 until Slice N passes its
   - Add simulated DTMF 4-digit keypad UI with local Web Audio dual-tone beeps, demo PIN hints on caller cards, `AUTH_BLOCKED` badge styling, and update/add `tests/test_tools.py` and `tests/test_auth.py`.
 - [x] **T5.4 — Unverified Callback Isolation (`agent/voice_agent.py`, `agent/tools.py`, `agent/prompts.py`, `tests/test_auth.py`)**
   - Force `customer_id = NULL` and prepend `[UNVERIFIED] ` to callback notes for unauthenticated sessions in both `enforce_session_auth` (mutating `args` in-place) and `book_rm_callback` (defense-in-depth), update prompt guidance, and verify via `pytest`.
+
+## Slice 6: Security Audit Hardening, Race Fixes & Documentation Accuracy
+- [x] **T6.1 — Single-Use Session Tokens, ADK `delete_session()`, `callbacks.session_id` Scoping & `pending_auth_phone` Sync (`server/main.py`, `db/init.sql`, `db/repository.py`, `agent/tools.py`, `frontend/app.js`)**
+  - Mint `session_id` + `session_token` via `POST /api/session`, enforce token checks on `WS /ws/call/{session_id}` and `GET /api/audit/{session_id}`, reject session reuse (`4409`), delete ADK session in `finally`, scope `callbacks` by `session_id`, and keep keypad modal synced on `pending_auth_phone` changes.
+- [x] **T6.2 — Off-Loop `scrypt`, `dtmf_pin` Throttle, Non-Dict JSON Guard, Safe `customer_id` Parsing, DB Resilience & Callback Dedupe (`compliance/auth.py`, `db/repository.py`, `server/main.py`, `agent/voice_agent.py`, `agent/tools.py`)**
+  - Run `scrypt` off the event loop via `asyncio.to_thread`, only hash missing demo PINs at startup, throttle `dtmf_pin` per WS, guard non-dict WS JSON, safely parse `customer_id` (rejecting booleans/strings), add `command_timeout=10.0` + startup retries + `PostgresError` guards, and deduplicate identical callbacks within 60s per session.
+- [x] **T6.3 — `preferred_slot` Redaction, Negation-Aware `policy_guard.py` Expansion & Disconnect Transcript Flush (`agent/tools.py`, `compliance/policy_guard.py`, `server/main.py`)**
+  - Redact `preferred_slot` in `book_rm_callback`, expand SEBI return-guarantee regex with negation safety, and flush remaining turn buffers in `finally` on abrupt disconnect.
+- [x] **T6.4 — `turn_id`-Correlated `client_metrics` & Barge-In Speech-End Tracking (`db/init.sql`, `db/repository.py`, `server/main.py`, `frontend/app.js`)**
+  - Add `call_audit_logs.turn_id`, emit `turn_start` with `turn_id`, buffer early `client_metrics` per `turn_id`, update strictly `WHERE session_id = $1 AND turn_id = $2 AND speaker = 'AGENT'`, and track `pendingBargeInSpeechEndMs` in `frontend/app.js`.
+- [x] **T6.5 — Adversarial/Regression Tests & `README.md` Accuracy Sync (`tests/`, `README.md`)**
+  - Add Slice 6 unit & integration tests across `test_policy_guard.py`, `test_tools.py`, `test_auth.py`, and `test_telemetry.py`, and sync `README.md` with exact test counts, post-turn compliance semantics, `POST /api/session` auth, and `Known Limitations & Production Roadmap`.
+
+## Slice 7: Deterministic HITL Read-Back Confirmation & Session-Scoped Soft-Cancel
+- [x] **T7.1 — `callbacks.status` Migration, Soft-Cancel SQL & Dedupe Filter (`db/init.sql`, `db/repository.py`)**
+  - Add `status` (`SCHEDULED` | `CANCELLED`) and `cancelled_at` to `callbacks` with idempotent migration, filter 60s dedupe to `status = 'SCHEDULED'`, include status fields in `get_session_audit`, and implement `cancel_callback(callback_id, session_id)`.
+- [x] **T7.2 — HITL Staging Store, Two-Phase `book_rm_callback`, `cancel_rm_callback` & WebSocket Handler (`agent/hitl.py`, `agent/tools.py`, `agent/voice_agent.py`, `agent/prompts.py`, `server/main.py`)**
+  - Implement `agent/hitl.py` (`stage_pending_callback`, `peek_pending_callback`, `consume_pending_callback`, `clear_pending_callback`), stage callbacks in `book_rm_callback` returning `CONFIRMATION_REQUIRED`, add `cancel_rm_callback`, handle `callback_confirm` in `server/main.py`, and update `SYSTEM_PROMPT`.
+- [x] **T7.3 — HITL Read-Back UI Card, Callback Status Badges, Tests & `README.md` Sync (`frontend/index.html`, `frontend/app.js`, `tests/`, `README.md`)**
+  - Add dark-mode HITL Callback Confirmation card with countdown and Confirm/Cancel buttons, render `SCHEDULED`/`CANCELLED` status pills, update `test_tools.py`/`test_auth.py`, add `tests/test_hitl.py`, and sync `README.md`.

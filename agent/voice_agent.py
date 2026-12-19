@@ -16,10 +16,15 @@ from agent.prompts import SYSTEM_PROMPT
 from agent.tools import (
     book_rm_callback,
     calculate_sip_or_loan_plan,
+    cancel_rm_callback,
     normalize_phone,
     verify_customer_kyc,
 )
-from compliance.auth import sync_tool_context_auth_state, update_session_auth_state
+from compliance.auth import (
+    parse_customer_id,
+    sync_tool_context_auth_state,
+    update_session_auth_state,
+)
 
 load_dotenv()
 
@@ -67,8 +72,13 @@ async def enforce_session_auth(
                 args["notes"] = raw_notes
             return None
 
-        requested_cid = args.get("customer_id")
-        if requested_cid is not None and int(requested_cid) != int(verified_cid):
+        ok, requested_cid = parse_customer_id(args.get("customer_id"))
+        if not ok:
+            return {
+                "status": "INVALID_CUSTOMER_ID",
+                "message": "Invalid customer_id; expected an integer or null.",
+            }
+        if requested_cid is not None and requested_cid != int(verified_cid):
             tool_context.state["pending_security_event"] = "CROSS_USER_BLOCKED"
             if session_id:
                 update_session_auth_state(
@@ -83,6 +93,15 @@ async def enforce_session_auth(
             }
         if requested_cid is None:
             args["customer_id"] = int(verified_cid)
+        return None
+
+    if tool_name == "cancel_rm_callback":
+        ok, requested_cb_id = parse_customer_id(args.get("callback_id"))
+        if not ok or requested_cb_id is None or requested_cb_id <= 0:
+            return {
+                "status": "INVALID_CALLBACK_ID",
+                "message": "Invalid callback_id; expected a positive integer.",
+            }
         return None
 
     return None
@@ -100,6 +119,7 @@ def build_agent() -> Agent:
             verify_customer_kyc,
             calculate_sip_or_loan_plan,
             book_rm_callback,
+            cancel_rm_callback,
         ],
         before_tool_callback=enforce_session_auth,
     )

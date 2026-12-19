@@ -1,18 +1,24 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import logging
 import time
 from typing import Any
 
+import asyncpg
 from google.adk.tools import ToolContext
 
+from agent.hitl import stage_pending_callback
 from compliance.auth import (
     mask_phone,
+    parse_customer_id,
     sync_tool_context_auth_state,
     update_session_auth_state,
 )
 from compliance.pii_redactor import redact_pii
 from db.repository import repo
+
+logger = logging.getLogger(__name__)
 
 SEBI_SIP_DISCLOSURE = (
     "Mutual fund investments are subject to market risks; "
@@ -59,7 +65,16 @@ async def verify_customer_kyc(phone: str, tool_context: ToolContext) -> dict[str
                 "tool_latency_ms": _elapsed_ms(start_ts),
             }
 
-        customer = await repo.get_customer_by_id(int(verified_cid))
+        try:
+            customer = await repo.get_customer_by_id(int(verified_cid))
+        except (asyncpg.PostgresError, RuntimeError) as exc:
+            logger.warning("verify_customer_kyc DB error: %s", type(exc).__name__)
+            return {
+                "status": "SERVICE_UNAVAILABLE",
+                "message": "Customer verification service is temporarily unavailable.",
+                "tool_latency_ms": _elapsed_ms(start_ts),
+            }
+
         if customer is None:
             return {
                 "status": "NOT_FOUND",
@@ -89,7 +104,16 @@ async def verify_customer_kyc(phone: str, tool_context: ToolContext) -> dict[str
             "tool_latency_ms": _elapsed_ms(start_ts),
         }
 
-    auth_state = await repo.get_customer_auth_state(normalized_phone)
+    try:
+        auth_state = await repo.get_customer_auth_state(normalized_phone)
+    except (asyncpg.PostgresError, RuntimeError) as exc:
+        logger.warning("verify_customer_kyc auth lookup error: %s", type(exc).__name__)
+        return {
+            "status": "SERVICE_UNAVAILABLE",
+            "message": "Customer verification service is temporarily unavailable.",
+            "tool_latency_ms": _elapsed_ms(start_ts),
+        }
+
     if auth_state is None:
         return {
             "status": "NOT_FOUND",
@@ -110,7 +134,10 @@ async def verify_customer_kyc(phone: str, tool_context: ToolContext) -> dict[str
                 ),
                 "tool_latency_ms": _elapsed_ms(start_ts),
             }
-        await repo.reset_failed_pin_attempts(int(auth_state["customer_id"]))
+        try:
+            await repo.reset_failed_pin_attempts(int(auth_state["customer_id"]))
+        except (asyncpg.PostgresError, RuntimeError) as exc:
+            logger.warning("reset_failed_pin_attempts error: %s", type(exc).__name__)
         failed_attempts = 0
 
     tool_context.state["pending_auth_phone"] = normalized_phone
@@ -199,14 +226,21 @@ async def book_rm_callback(
     """Redact PII first, then enforce session-bound isolation before saving RM callback."""
     start_ts = time.perf_counter()
     verified_cid: int | None = None
+    session_id: str | None = None
+
     if tool_context is not None:
-        sync_tool_context_auth_state(tool_context)
+        session_id = sync_tool_context_auth_state(tool_context)
+        if not session_id and getattr(tool_context, "state", None) is not None:
+            raw_sid = tool_context.state.get("session_id")
+            if isinstance(raw_sid, str) and raw_sid:
+                session_id = raw_sid
         raw_verified_cid = tool_context.state.get("verified_customer_id")
         if raw_verified_cid is not None:
             verified_cid = int(raw_verified_cid)
 
     redacted_notes = redact_pii(notes).redacted_text.strip()
     redacted_topic = redact_pii(topic).redacted_text
+    redacted_slot = redact_pii(preferred_slot).redacted_text
 
     if verified_cid is None:
         effective_customer_id: int | None = None
@@ -216,7 +250,14 @@ async def book_rm_callback(
         else:
             final_notes = redacted_notes
     else:
-        if customer_id is not None and int(customer_id) != verified_cid:
+        ok, parsed_cid = parse_customer_id(customer_id)
+        if not ok:
+            return {
+                "status": "INVALID_CUSTOMER_ID",
+                "message": "Invalid customer_id; expected an integer or null.",
+                "tool_latency_ms": _elapsed_ms(start_ts),
+            }
+        if parsed_cid is not None and parsed_cid != verified_cid:
             return {
                 "status": "ACCESS_DENIED_CROSS_USER",
                 "message": (
@@ -229,16 +270,92 @@ async def book_rm_callback(
         verification_state = "VERIFIED"
         final_notes = redacted_notes
 
-    callback_id = await repo.insert_callback(
-        customer_id=effective_customer_id,
-        topic=redacted_topic,
-        preferred_slot=preferred_slot,
-        redacted_notes=final_notes,
+    if not session_id:
+        return {
+            "status": "MISSING_SESSION",
+            "message": "Active session is required to stage a callback.",
+            "tool_latency_ms": _elapsed_ms(start_ts),
+        }
+
+    staged = stage_pending_callback(
+        session_id=session_id,
+        payload={
+            "customer_id": effective_customer_id,
+            "topic": redacted_topic,
+            "preferred_slot": redacted_slot,
+            "redacted_notes": final_notes,
+            "verification_state": verification_state,
+        },
+        ttl_sec=120,
     )
+
     return {
-        "status": "BOOKED",
-        "callback_id": callback_id,
-        "preferred_slot": preferred_slot,
+        "status": "CONFIRMATION_REQUIRED",
+        "confirmation_id": staged["confirmation_id"],
+        "topic": redacted_topic,
+        "preferred_slot": redacted_slot,
         "verification_state": verification_state,
+        "expires_in_sec": staged["ttl_sec"],
+        "message": (
+            f"Callback details staged for confirmation (ID: {staged['confirmation_id']}). "
+            f"Read back the topic ({redacted_topic}) and slot ({redacted_slot}) clearly to the caller "
+            "and ask them to click Confirm on their screen to finalize the booking."
+        ),
+        "tool_latency_ms": _elapsed_ms(start_ts),
+    }
+
+
+async def cancel_rm_callback(
+    callback_id: int,
+    tool_context: ToolContext | None = None,
+) -> dict[str, Any]:
+    """Soft-cancel a scheduled RM callback scoped strictly to the current session."""
+    start_ts = time.perf_counter()
+    session_id: str | None = None
+    if tool_context is not None:
+        session_id = sync_tool_context_auth_state(tool_context)
+        if not session_id and getattr(tool_context, "state", None) is not None:
+            raw_sid = tool_context.state.get("session_id")
+            if isinstance(raw_sid, str) and raw_sid:
+                session_id = raw_sid
+
+    if not session_id:
+        return {
+            "status": "MISSING_SESSION",
+            "message": "Active session is required to cancel a callback.",
+            "tool_latency_ms": _elapsed_ms(start_ts),
+        }
+
+    ok, parsed_id = parse_customer_id(callback_id)
+    if not ok or parsed_id is None or parsed_id <= 0:
+        return {
+            "status": "INVALID_CALLBACK_ID",
+            "message": "Invalid callback_id; expected a positive integer.",
+            "tool_latency_ms": _elapsed_ms(start_ts),
+        }
+
+    try:
+        cancelled = await repo.cancel_callback(parsed_id, session_id)
+    except (asyncpg.PostgresError, RuntimeError) as exc:
+        logger.warning("cancel_rm_callback DB error: %s", type(exc).__name__)
+        return {
+            "status": "SERVICE_UNAVAILABLE",
+            "message": "Callback cancellation service is temporarily unavailable.",
+            "tool_latency_ms": _elapsed_ms(start_ts),
+        }
+
+    if cancelled is None:
+        return {
+            "status": "NOT_FOUND",
+            "message": "No active callback with that ID was found for this session.",
+            "tool_latency_ms": _elapsed_ms(start_ts),
+        }
+
+    return {
+        "status": "CANCELLED",
+        "callback_id": cancelled["callback_id"],
+        "topic": cancelled["topic"],
+        "preferred_slot": cancelled["preferred_slot"],
+        "cancelled_at": cancelled["cancelled_at"],
         "tool_latency_ms": _elapsed_ms(start_ts),
     }

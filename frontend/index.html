@@ -666,6 +666,116 @@
       color: var(--text-primary);
     }
 
+    /* HITL Callback Read-Back Confirmation Card */
+    .hitl-confirm-card {
+      background: rgba(10, 16, 29, 0.94);
+      border: 1px solid rgba(16, 185, 129, 0.42);
+      border-radius: 12px;
+      padding: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      box-shadow: 0 12px 30px rgba(0, 0, 0, 0.45);
+      animation: slide-down 0.2s ease-out;
+    }
+    .hitl-confirm-card[hidden] {
+      display: none;
+    }
+    .hitl-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+    }
+    .hitl-title {
+      font-size: 0.86rem;
+      font-weight: 700;
+      color: #34d399;
+    }
+    .hitl-sub {
+      display: inline-block;
+      margin-top: 3px;
+      font-family: var(--font-mono);
+      font-size: 0.68rem;
+      font-weight: 700;
+      padding: 2px 7px;
+      border-radius: 999px;
+      text-transform: uppercase;
+    }
+    .hitl-badge-verified {
+      background: rgba(16, 185, 129, 0.16);
+      border: 1px solid rgba(16, 185, 129, 0.4);
+      color: #34d399;
+    }
+    .hitl-badge-unverified {
+      background: rgba(245, 158, 11, 0.16);
+      border: 1px solid rgba(245, 158, 11, 0.4);
+      color: #fbbf24;
+    }
+    .hitl-timer {
+      font-family: var(--font-mono);
+      font-size: 0.74rem;
+      font-weight: 700;
+      color: var(--accent-blue);
+      background: rgba(56, 189, 248, 0.12);
+      border: 1px solid rgba(56, 189, 248, 0.32);
+      border-radius: 999px;
+      padding: 3px 9px;
+      white-space: nowrap;
+    }
+    .hitl-details {
+      background: rgba(15, 23, 42, 0.75);
+      border: 1px solid var(--border-glass);
+      border-radius: 9px;
+      padding: 9px 11px;
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+    .hitl-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      gap: 10px;
+      font-size: 0.8rem;
+    }
+    .hitl-label {
+      color: var(--text-muted);
+      font-size: 0.73rem;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+    .hitl-val {
+      color: var(--text-primary);
+      font-weight: 600;
+      text-align: right;
+    }
+    .hitl-feedback {
+      font-size: 0.75rem;
+      color: var(--text-secondary);
+    }
+    .hitl-actions {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+    }
+    .btn-hitl-confirm {
+      background: linear-gradient(135deg, #10b981, #059669);
+      color: #ffffff;
+      border: none;
+      border-radius: 8px;
+      padding: 8px 10px;
+      font-size: 0.8rem;
+    }
+    .btn-hitl-cancel {
+      background: rgba(51, 65, 85, 0.65);
+      border: 1px solid var(--border-glass);
+      color: var(--text-secondary);
+      border-radius: 8px;
+      padding: 8px 10px;
+      font-size: 0.8rem;
+    }
+
     .pii-pill {
       background: rgba(168, 85, 247, 0.16);
       color: #d8b4fe;
@@ -738,6 +848,27 @@
 
     .callback-slot {
       color: var(--accent-blue);
+    }
+
+    .cb-status-pill {
+      font-family: var(--font-mono);
+      font-size: 0.67rem;
+      font-weight: 700;
+      padding: 2px 7px;
+      border-radius: 999px;
+      text-transform: uppercase;
+    }
+
+    .cb-status-scheduled {
+      background: rgba(16, 185, 129, 0.16);
+      border: 1px solid rgba(16, 185, 129, 0.38);
+      color: #34d399;
+    }
+
+    .cb-status-cancelled {
+      background: rgba(239, 68, 68, 0.16);
+      border: 1px solid rgba(239, 68, 68, 0.38);
+      color: #f87171;
     }
 
     .callback-topic {
@@ -877,6 +1008,35 @@
           </div>
 
           <button type="button" class="dtmf-cancel-btn" id="btn-dtmf-cancel">Cancel Verification</button>
+        </div>
+
+        <!-- HITL RM Callback Read-Back Confirmation Card (REQ-HITL-01..02) -->
+        <div class="hitl-confirm-card" id="hitl-confirm-card" hidden aria-label="RM Callback Confirmation">
+          <div class="hitl-header">
+            <div>
+              <div class="hitl-title">Confirm RM Callback</div>
+              <div class="hitl-sub hitl-badge-unverified" id="hitl-verification-badge">UNVERIFIED</div>
+            </div>
+            <span class="hitl-timer" id="hitl-timer">120s</span>
+          </div>
+
+          <div class="hitl-details">
+            <div class="hitl-row">
+              <span class="hitl-label">Topic</span>
+              <span class="hitl-val" id="hitl-topic">--</span>
+            </div>
+            <div class="hitl-row">
+              <span class="hitl-label">Slot</span>
+              <span class="hitl-val" id="hitl-slot">--</span>
+            </div>
+          </div>
+
+          <div class="hitl-feedback" id="hitl-feedback">Review the read-back details and tap Confirm to save.</div>
+
+          <div class="hitl-actions">
+            <button type="button" class="btn-hitl-confirm" id="btn-hitl-confirm">Confirm &amp; Book</button>
+            <button type="button" class="btn-hitl-cancel" id="btn-hitl-cancel">Cancel</button>
+          </div>
         </div>
 
         <div>

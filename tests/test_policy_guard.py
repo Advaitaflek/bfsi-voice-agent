@@ -16,11 +16,29 @@ from compliance.policy_guard import evaluate_compliance
         "You will get an assured return of 14 percent.",
         "It is a zero risk return plan.",
         "Zero-risk returns guaranteed.",
+        "Your returns are guaranteed.",
+        "Aapko minimum 15% return milega.",
+        "There is absolutely no risk.",
+        "You cannot lose money in this investment.",
+        "Historically 15%, so expect similar returns.",
     ],
 )
 def test_agent_prohibited_return_violations(phrase: str) -> None:
     status = evaluate_compliance("AGENT", phrase, [])
     assert status == "VIOLATION_GUARANTEED_RETURN"
+
+
+@pytest.mark.parametrize(
+    "safe_phrase",
+    [
+        "Mutual fund investments are subject to market risks; returns are illustrative and not guaranteed.",
+        "Historically this fund delivered ~12%, though returns are illustrative and not guaranteed.",
+        "There are no guaranteed returns in mutual funds.",
+        "We cannot guarantee returns on equity SIP plans.",
+    ],
+)
+def test_agent_benign_disclaimers_and_negations_are_compliant(safe_phrase: str) -> None:
+    assert evaluate_compliance("AGENT", safe_phrase, []) == "COMPLIANT"
 
 
 def test_case_insensitive_speaker_and_precedence() -> None:

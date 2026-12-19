@@ -1,22 +1,29 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+import hmac
 import json
+import logging
 import math
 import os
 from pathlib import Path
+import secrets
 import time
 from typing import Any
+import uuid
 
+import asyncpg
 from dotenv import load_dotenv
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, Header, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.staticfiles import StaticFiles
 from google.adk.agents import LiveRequestQueue
 from google.adk.events import Event, EventActions
 from google.genai import types
 
+from agent.hitl import clear_pending_callback, consume_pending_callback
 from agent.voice_agent import APP_NAME, build_run_config, build_runner, session_service
 from compliance.auth import (
     clear_session_auth_state,
@@ -29,9 +36,39 @@ from compliance.pii_redactor import redact_pii
 from compliance.policy_guard import evaluate_compliance
 from db.repository import repo
 
+logger = logging.getLogger(__name__)
+
 DEFAULT_DATABASE_URL = "postgresql://bfsi_user:bfsi_pass@localhost:5433/bfsi_voice"
 FRONTEND_DIR = Path(__file__).resolve().parent.parent / "frontend"
 SPEECH_RMS_THRESHOLD = 500.0
+SESSION_TTL_SEC = 7200.0
+PIN_MIN_INTERVAL_SEC = 0.5
+PIN_WINDOW_SEC = 10.0
+PIN_WINDOW_MAX_ATTEMPTS = 5
+
+# Server-issued single-use session registry:
+# session_id -> {"token": str, "state": "created"|"active"|"closed", "created_at": float, "closed_at": float|None}
+_SESSION_REGISTRY: dict[str, dict[str, Any]] = {}
+
+
+def _prune_session_registry(now_ts: float) -> None:
+    stale_ids = [
+        sid
+        for sid, meta in _SESSION_REGISTRY.items()
+        if (meta["state"] == "closed" and (now_ts - float(meta.get("closed_at") or meta["created_at"])) > SESSION_TTL_SEC)
+        or (meta["state"] == "created" and (now_ts - float(meta["created_at"])) > SESSION_TTL_SEC)
+    ]
+    for sid in stale_ids:
+        _SESSION_REGISTRY.pop(sid, None)
+
+
+def _verify_session_token(session_id: str, token: str | None) -> dict[str, Any] | None:
+    entry = _SESSION_REGISTRY.get(session_id)
+    if entry is None or not token:
+        return None
+    if not hmac.compare_digest(str(token), str(entry["token"])):
+        return None
+    return entry
 
 
 def _pcm16_rms(chunk: bytes) -> float:
@@ -99,23 +136,71 @@ async def lifespan(_: FastAPI):
 app = FastAPI(title="FinTrust India BFSI Voice Agent", lifespan=lifespan)
 
 
+@app.post("/api/session", status_code=201)
+async def create_session() -> dict[str, str]:
+    """Mint a single-use server-generated session_id and session_token."""
+    now_ts = time.time()
+    _prune_session_registry(now_ts)
+    session_id = uuid.uuid4().hex
+    session_token = secrets.token_urlsafe(32)
+    _SESSION_REGISTRY[session_id] = {
+        "token": session_token,
+        "state": "created",
+        "created_at": now_ts,
+        "closed_at": None,
+    }
+    return {"session_id": session_id, "session_token": session_token}
+
+
 @app.get("/api/audit/{session_id}")
-async def get_session_audit(session_id: str) -> dict[str, Any]:
-    """Return all audit logs for a session and recent RM callback entries."""
-    return await repo.get_session_audit(session_id)
+async def get_session_audit(
+    session_id: str,
+    x_session_token: str | None = Header(default=None, alias="X-Session-Token"),
+    token: str | None = Query(default=None),
+) -> dict[str, Any]:
+    """Return session-scoped audit logs and callbacks after token verification."""
+    provided_token = x_session_token or token
+    if _verify_session_token(session_id, provided_token) is None:
+        raise HTTPException(status_code=401, detail="Invalid or missing session token.")
+    try:
+        return await repo.get_session_audit(session_id)
+    except (asyncpg.PostgresError, RuntimeError) as exc:
+        logger.warning("get_session_audit DB error: %s", type(exc).__name__)
+        raise HTTPException(status_code=503, detail="Database temporarily unavailable.")
 
 
 @app.get("/api/metrics/summary")
 async def get_metrics_summary() -> dict[str, Any]:
     """Return aggregate Cortex-Lite telemetry metrics across stored call logs."""
-    return await repo.get_cortex_summary()
+    try:
+        return await repo.get_cortex_summary()
+    except (asyncpg.PostgresError, RuntimeError) as exc:
+        logger.warning("get_metrics_summary DB error: %s", type(exc).__name__)
+        raise HTTPException(status_code=503, detail="Database temporarily unavailable.")
 
 
 @app.websocket("/ws/call/{session_id}")
 async def call_websocket(websocket: WebSocket, session_id: str) -> None:
     """Full-duplex audio and telemetry WebSocket bridge to Google ADK Live."""
+    token = websocket.query_params.get("token")
+    entry = _verify_session_token(session_id, token)
+    if entry is None:
+        await websocket.accept()
+        await websocket.close(code=4401, reason="Invalid or missing session token")
+        return
+
+    if entry["state"] != "created":
+        await websocket.accept()
+        await websocket.close(code=4409, reason="Session already active or closed")
+        return
+
+    entry["state"] = "active"
     await websocket.accept()
-    await repo.upsert_session_start(session_id)
+
+    try:
+        await repo.upsert_session_start(session_id)
+    except (asyncpg.PostgresError, RuntimeError) as exc:
+        logger.warning("upsert_session_start DB error: %s", type(exc).__name__)
 
     user_id = f"caller_{session_id}"
     existing_session = await session_service.get_session(
@@ -128,6 +213,7 @@ async def call_websocket(websocket: WebSocket, session_id: str) -> None:
             app_name=APP_NAME,
             user_id=user_id,
             session_id=session_id,
+            state={"session_id": session_id},
         )
 
     live_request_queue = LiveRequestQueue()
@@ -145,8 +231,12 @@ async def call_websocket(websocket: WebSocket, session_id: str) -> None:
     last_user_speech_ts: float | None = None
     ttfa_recorded = False
     current_turn_ttfa_ms: int | None = None
-    pending_client_ttfa_ms: int | None = None
-    pending_barge_in_flush_ms: int | None = None
+    current_turn_id = 0
+    active_agent_turn_id: int | None = None
+    flushing_agent_turn_id: int | None = None
+    pending_client_metrics: dict[int, dict[str, int | None]] = {}
+    pin_attempt_timestamps: deque[float] = deque()
+    last_pin_attempt_ts: float | None = None
 
     async def safe_send_json(payload: dict[str, Any]) -> None:
         try:
@@ -157,17 +247,20 @@ async def call_websocket(websocket: WebSocket, session_id: str) -> None:
     async def log_system_security_event(
         text: str, compliance_status: str = "COMPLIANT"
     ) -> None:
-        row = await repo.insert_audit_log(
-            session_id=session_id,
-            speaker="SYSTEM",
-            raw_redacted_text=text,
-            pii_detected_types=[],
-            compliance_status=compliance_status,
-            ttfa_ms=None,
-            is_barge_in=False,
-            tool_called=None,
-        )
-        await safe_send_json({"type": "audit_update", "log": row})
+        try:
+            row = await repo.insert_audit_log(
+                session_id=session_id,
+                speaker="SYSTEM",
+                raw_redacted_text=text,
+                pii_detected_types=[],
+                compliance_status=compliance_status,
+                ttfa_ms=None,
+                is_barge_in=False,
+                tool_called=None,
+            )
+            await safe_send_json({"type": "audit_update", "log": row})
+        except (asyncpg.PostgresError, RuntimeError) as exc:
+            logger.warning("log_system_security_event DB error: %s", type(exc).__name__)
 
     async def sync_adk_session_state(state_delta: dict[str, Any]) -> None:
         current_session = await session_service.get_session(
@@ -218,6 +311,17 @@ async def call_websocket(websocket: WebSocket, session_id: str) -> None:
                     "attempts_remaining": payload.get("attempts_remaining", 3),
                 }
             )
+        elif status == "CONFIRMATION_REQUIRED":
+            await safe_send_json(
+                {
+                    "type": "confirm_callback",
+                    "confirmation_id": payload.get("confirmation_id"),
+                    "topic": payload.get("topic"),
+                    "preferred_slot": payload.get("preferred_slot"),
+                    "verification_state": payload.get("verification_state"),
+                    "expires_in_sec": payload.get("expires_in_sec", 120),
+                }
+            )
         elif status == "ACCESS_DENIED_CROSS_USER":
             update_session_auth_state(session_id, pending_security_event=None)
             await log_system_security_event(
@@ -230,7 +334,36 @@ async def call_websocket(websocket: WebSocket, session_id: str) -> None:
                 compliance_status="AUTH_BLOCKED",
             )
 
+    def _is_pin_rate_limited() -> bool:
+        nonlocal last_pin_attempt_ts
+        now_mono = time.monotonic()
+        if (
+            last_pin_attempt_ts is not None
+            and (now_mono - last_pin_attempt_ts) < PIN_MIN_INTERVAL_SEC
+        ):
+            return True
+        while pin_attempt_timestamps and (now_mono - pin_attempt_timestamps[0]) > PIN_WINDOW_SEC:
+            pin_attempt_timestamps.popleft()
+        if len(pin_attempt_timestamps) >= PIN_WINDOW_MAX_ATTEMPTS:
+            return True
+        last_pin_attempt_ts = now_mono
+        pin_attempt_timestamps.append(now_mono)
+        return False
+
     async def handle_dtmf_pin(raw_pin: Any) -> None:
+        if _is_pin_rate_limited():
+            await safe_send_json(
+                {
+                    "type": "pin_result",
+                    "status": "RATE_LIMITED",
+                    "attempts_remaining": None,
+                    "locked_until": None,
+                    "kyc_status": None,
+                    "full_name": None,
+                }
+            )
+            return
+
         pin = str(raw_pin or "")
         pending_phone = get_session_auth_state(session_id).get("pending_auth_phone")
         if not pending_phone:
@@ -253,7 +386,22 @@ async def call_websocket(websocket: WebSocket, session_id: str) -> None:
             )
             return
 
-        auth_state = await repo.get_customer_auth_state(str(pending_phone))
+        try:
+            auth_state = await repo.get_customer_auth_state(str(pending_phone))
+        except (asyncpg.PostgresError, RuntimeError) as exc:
+            logger.warning("handle_dtmf_pin auth lookup error: %s", type(exc).__name__)
+            await safe_send_json(
+                {
+                    "type": "pin_result",
+                    "status": "SERVICE_UNAVAILABLE",
+                    "attempts_remaining": None,
+                    "locked_until": None,
+                    "kyc_status": None,
+                    "full_name": None,
+                }
+            )
+            return
+
         if auth_state is None:
             await safe_send_json(
                 {
@@ -293,49 +441,69 @@ async def call_websocket(websocket: WebSocket, session_id: str) -> None:
             )
             return
 
-        if locked_until is not None and locked_until <= now_utc:
+        try:
+            if locked_until is not None and locked_until <= now_utc:
+                await repo.reset_failed_pin_attempts(customer_id)
+
+            pin_ok = await asyncio.to_thread(
+                verify_pin, pin, auth_state.get("pin_hash") or ""
+            )
+
+            if not pin_ok:
+                attempt_res = await repo.record_failed_pin_attempt(customer_id)
+                if attempt_res["locked"]:
+                    pin_status = "LOCKED"
+                    audit_msg = (
+                        "[AUTH] Account locked for 15 minutes after 3 consecutive invalid "
+                        "keypad PIN attempts (LOCKOUT_TRIGGERED)."
+                    )
+                    llm_msg = (
+                        "[SYSTEM_AUTH_NOTICE] Caller entered 3 consecutive invalid PINs and the "
+                        "account is now locked for 15 minutes. Politely inform the caller and offer "
+                        "generic EMI or SIP calculators or an RM callback."
+                    )
+                else:
+                    pin_status = "INVALID_PIN"
+                    rem = attempt_res["attempts_remaining"]
+                    audit_msg = (
+                        f"[AUTH] Invalid keypad PIN attempt (INVALID_PIN). "
+                        f"{rem} attempts remaining."
+                    )
+                    llm_msg = (
+                        f"[SYSTEM_AUTH_NOTICE] Caller entered an incorrect PIN on the secure keypad. "
+                        f"{rem} attempts remaining. Politely ask them to try again on the keypad."
+                    )
+
+                await log_system_security_event(audit_msg, compliance_status="AUTH_BLOCKED")
+                await safe_send_json(
+                    {
+                        "type": "pin_result",
+                        "status": pin_status,
+                        "attempts_remaining": attempt_res["attempts_remaining"],
+                        "locked_until": attempt_res["locked_until"],
+                        "kyc_status": auth_state["kyc_status"],
+                        "full_name": auth_state["full_name"],
+                    }
+                )
+                send_llm_system_notice(llm_msg)
+                return
+
             await repo.reset_failed_pin_attempts(customer_id)
-
-        if not verify_pin(pin, auth_state.get("pin_hash") or ""):
-            attempt_res = await repo.record_failed_pin_attempt(customer_id)
-            if attempt_res["locked"]:
-                pin_status = "LOCKED"
-                audit_msg = (
-                    "[AUTH] Account locked for 15 minutes after 3 consecutive invalid "
-                    "keypad PIN attempts (LOCKOUT_TRIGGERED)."
-                )
-                llm_msg = (
-                    "[SYSTEM_AUTH_NOTICE] Caller entered 3 consecutive invalid PINs and the "
-                    "account is now locked for 15 minutes. Politely inform the caller and offer "
-                    "generic EMI or SIP calculators or an RM callback."
-                )
-            else:
-                pin_status = "INVALID_PIN"
-                rem = attempt_res["attempts_remaining"]
-                audit_msg = (
-                    f"[AUTH] Invalid keypad PIN attempt (INVALID_PIN). "
-                    f"{rem} attempts remaining."
-                )
-                llm_msg = (
-                    f"[SYSTEM_AUTH_NOTICE] Caller entered an incorrect PIN on the secure keypad. "
-                    f"{rem} attempts remaining. Politely ask them to try again on the keypad."
-                )
-
-            await log_system_security_event(audit_msg, compliance_status="AUTH_BLOCKED")
+            profile = await repo.get_customer_by_id(customer_id)
+        except (asyncpg.PostgresError, RuntimeError) as exc:
+            logger.warning("handle_dtmf_pin DB error: %s", type(exc).__name__)
             await safe_send_json(
                 {
                     "type": "pin_result",
-                    "status": pin_status,
-                    "attempts_remaining": attempt_res["attempts_remaining"],
-                    "locked_until": attempt_res["locked_until"],
-                    "kyc_status": auth_state["kyc_status"],
-                    "full_name": auth_state["full_name"],
+                    "status": "SERVICE_UNAVAILABLE",
+                    "attempts_remaining": None,
+                    "locked_until": None,
+                    "kyc_status": None,
+                    "full_name": None,
                 }
             )
-            send_llm_system_notice(llm_msg)
             return
 
-        await repo.reset_failed_pin_attempts(customer_id)
         update_session_auth_state(
             session_id,
             verified_customer_id=customer_id,
@@ -353,7 +521,6 @@ async def call_websocket(websocket: WebSocket, session_id: str) -> None:
             }
         )
 
-        profile = await repo.get_customer_by_id(customer_id)
         kyc_status = profile["kyc_status"] if profile else auth_state["kyc_status"]
         full_name = profile["full_name"] if profile else auth_state["full_name"]
 
@@ -417,8 +584,123 @@ async def call_websocket(websocket: WebSocket, session_id: str) -> None:
             "or SIP calculators or an RM callback without personalized limits."
         )
 
-    async def flush_turn_buffers(is_barge_in: bool, ttfa_ms: int | None) -> None:
-        nonlocal pending_client_ttfa_ms, pending_barge_in_flush_ms
+    async def handle_callback_confirm(control: dict[str, Any]) -> None:
+        raw_conf_id = control.get("confirmation_id")
+        raw_decision = control.get("decision")
+        if (
+            not isinstance(raw_conf_id, str)
+            or not raw_conf_id
+            or raw_decision not in ("confirm", "cancel")
+        ):
+            await safe_send_json(
+                {
+                    "type": "callback_confirm_result",
+                    "status": "INVALID",
+                    "callback_id": None,
+                    "deduplicated": None,
+                }
+            )
+            return
+
+        outcome, staged = consume_pending_callback(session_id, raw_conf_id)
+        if outcome == "INVALID":
+            await safe_send_json(
+                {
+                    "type": "callback_confirm_result",
+                    "status": "INVALID",
+                    "callback_id": None,
+                    "deduplicated": None,
+                }
+            )
+            return
+
+        if outcome == "EXPIRED":
+            await log_system_security_event(
+                "[HITL] Pending RM callback confirmation expired before caller confirmed (EXPIRED).",
+                compliance_status="COMPLIANT",
+            )
+            await safe_send_json(
+                {
+                    "type": "callback_confirm_result",
+                    "status": "EXPIRED",
+                    "callback_id": None,
+                    "deduplicated": None,
+                }
+            )
+            send_llm_system_notice(
+                "[SYSTEM_HITL_NOTICE] The callback confirmation window expired before the caller "
+                "confirmed. Ask if they would like to restage the callback."
+            )
+            return
+
+        if raw_decision == "cancel" or staged is None:
+            await log_system_security_event(
+                "[HITL] Caller cancelled pending RM callback confirmation (CANCELLED).",
+                compliance_status="COMPLIANT",
+            )
+            await safe_send_json(
+                {
+                    "type": "callback_confirm_result",
+                    "status": "CANCELLED",
+                    "callback_id": None,
+                    "deduplicated": None,
+                }
+            )
+            send_llm_system_notice(
+                "[SYSTEM_HITL_NOTICE] Caller cancelled the pending callback request. Acknowledge "
+                "politely and ask if they need anything else."
+            )
+            return
+
+        try:
+            callback_id, deduplicated = await repo.insert_callback(
+                customer_id=staged.get("customer_id"),
+                topic=str(staged["topic"]),
+                preferred_slot=str(staged["preferred_slot"]),
+                redacted_notes=str(staged["redacted_notes"]),
+                session_id=session_id,
+            )
+        except (asyncpg.PostgresError, RuntimeError) as exc:
+            logger.warning("handle_callback_confirm DB error: %s", type(exc).__name__)
+            await safe_send_json(
+                {
+                    "type": "callback_confirm_result",
+                    "status": "ERROR",
+                    "callback_id": None,
+                    "deduplicated": None,
+                }
+            )
+            send_llm_system_notice(
+                "[SYSTEM_HITL_NOTICE] Saving the callback failed due to a temporary service error. "
+                "Apologize politely and ask the caller to try again shortly."
+            )
+            return
+
+        await log_system_security_event(
+            f"[HITL] Caller confirmed RM callback #{callback_id} ({staged.get('verification_state', 'UNVERIFIED')}).",
+            compliance_status="COMPLIANT",
+        )
+        await safe_send_json(
+            {
+                "type": "callback_confirm_result",
+                "status": "BOOKED",
+                "callback_id": callback_id,
+                "deduplicated": deduplicated,
+            }
+        )
+        send_llm_system_notice(
+            f"[SYSTEM_HITL_NOTICE] Caller confirmed and callback #{callback_id} is now saved in "
+            f"PostgreSQL for {staged['preferred_slot']} "
+            f"(verification: {staged.get('verification_state', 'UNVERIFIED')}). "
+            f"Confirm callback ID {callback_id} politely to the caller."
+        )
+
+    async def flush_turn_buffers(
+        is_barge_in: bool,
+        ttfa_ms: int | None,
+        turn_id: int | None = None,
+    ) -> None:
+        nonlocal flushing_agent_turn_id
 
         user_text = "".join(user_transcript_buf).strip()
         agent_text = "".join(agent_transcript_buf).strip()
@@ -430,17 +712,21 @@ async def call_websocket(websocket: WebSocket, session_id: str) -> None:
             user_status = evaluate_compliance(
                 "USER", user_redaction.redacted_text, user_redaction.detected_types
             )
-            user_log = await repo.insert_audit_log(
-                session_id=session_id,
-                speaker="USER",
-                raw_redacted_text=user_redaction.redacted_text,
-                pii_detected_types=user_redaction.detected_types,
-                compliance_status=user_status,
-                ttfa_ms=None,
-                is_barge_in=is_barge_in,
-                tool_called=None,
-            )
-            await safe_send_json({"type": "audit_update", "log": user_log})
+            try:
+                user_log = await repo.insert_audit_log(
+                    session_id=session_id,
+                    speaker="USER",
+                    raw_redacted_text=user_redaction.redacted_text,
+                    pii_detected_types=user_redaction.detected_types,
+                    compliance_status=user_status,
+                    ttfa_ms=None,
+                    is_barge_in=is_barge_in,
+                    tool_called=None,
+                    turn_id=turn_id,
+                )
+                await safe_send_json({"type": "audit_update", "log": user_log})
+            except (asyncpg.PostgresError, RuntimeError) as exc:
+                logger.warning("flush USER audit DB error: %s", type(exc).__name__)
 
         if agent_text:
             tool_called_str = (
@@ -449,52 +735,73 @@ async def call_websocket(websocket: WebSocket, session_id: str) -> None:
             tool_latency_ms = (
                 sum(pending_tool_latencies) if pending_tool_latencies else None
             )
-            c_ttfa = pending_client_ttfa_ms
-            b_flush = pending_barge_in_flush_ms
-            pending_client_ttfa_ms = None
-            pending_barge_in_flush_ms = None
+            flushing_agent_turn_id = turn_id
+            early_metrics = (
+                pending_client_metrics.pop(turn_id, {}) if turn_id is not None else {}
+            )
 
             agent_redaction = redact_pii(agent_text)
             agent_status = evaluate_compliance(
                 "AGENT", agent_redaction.redacted_text, agent_redaction.detected_types
             )
-            agent_log = await repo.insert_audit_log(
-                session_id=session_id,
-                speaker="AGENT",
-                raw_redacted_text=agent_redaction.redacted_text,
-                pii_detected_types=agent_redaction.detected_types,
-                compliance_status=agent_status,
-                ttfa_ms=ttfa_ms,
-                server_ttfa_ms=ttfa_ms,
-                client_ttfa_ms=c_ttfa,
-                tool_latency_ms=tool_latency_ms,
-                barge_in_flush_ms=b_flush,
-                is_barge_in=is_barge_in,
-                tool_called=tool_called_str,
-            )
-            pending_tools.clear()
-            pending_tool_latencies.clear()
-            seen_response_ids.clear()
-            await safe_send_json({"type": "audit_update", "log": agent_log})
+            try:
+                agent_log = await repo.insert_audit_log(
+                    session_id=session_id,
+                    speaker="AGENT",
+                    raw_redacted_text=agent_redaction.redacted_text,
+                    pii_detected_types=agent_redaction.detected_types,
+                    compliance_status=agent_status,
+                    ttfa_ms=ttfa_ms,
+                    server_ttfa_ms=ttfa_ms,
+                    client_ttfa_ms=early_metrics.get("client_ttfa_ms"),
+                    tool_latency_ms=tool_latency_ms,
+                    barge_in_flush_ms=early_metrics.get("barge_in_flush_ms"),
+                    turn_id=turn_id,
+                    is_barge_in=is_barge_in,
+                    tool_called=tool_called_str,
+                )
+                if turn_id is not None and turn_id in pending_client_metrics:
+                    late = pending_client_metrics.pop(turn_id)
+                    patched = await repo.attach_client_metrics(
+                        session_id=session_id,
+                        client_ttfa_ms=late.get("client_ttfa_ms"),
+                        barge_in_flush_ms=late.get("barge_in_flush_ms"),
+                        turn_id=turn_id,
+                    )
+                    if patched is not None:
+                        agent_log = patched
+                await safe_send_json({"type": "audit_update", "log": agent_log})
+            except (asyncpg.PostgresError, RuntimeError) as exc:
+                logger.warning("flush AGENT audit DB error: %s", type(exc).__name__)
+            finally:
+                flushing_agent_turn_id = None
+                pending_tools.clear()
+                pending_tool_latencies.clear()
+                seen_response_ids.clear()
         elif is_barge_in and not user_text:
-            b_flush = pending_barge_in_flush_ms
-            pending_barge_in_flush_ms = None
-            barge_log = await repo.insert_audit_log(
-                session_id=session_id,
-                speaker="SYSTEM",
-                raw_redacted_text="[Caller interrupted agent]",
-                pii_detected_types=[],
-                compliance_status="COMPLIANT",
-                ttfa_ms=ttfa_ms,
-                server_ttfa_ms=ttfa_ms,
-                barge_in_flush_ms=b_flush,
-                is_barge_in=True,
-                tool_called=None,
+            early_metrics = (
+                pending_client_metrics.pop(turn_id, {}) if turn_id is not None else {}
             )
-            await safe_send_json({"type": "audit_update", "log": barge_log})
+            try:
+                barge_log = await repo.insert_audit_log(
+                    session_id=session_id,
+                    speaker="SYSTEM",
+                    raw_redacted_text="[Caller interrupted agent]",
+                    pii_detected_types=[],
+                    compliance_status="COMPLIANT",
+                    ttfa_ms=ttfa_ms,
+                    server_ttfa_ms=ttfa_ms,
+                    barge_in_flush_ms=early_metrics.get("barge_in_flush_ms"),
+                    turn_id=turn_id,
+                    is_barge_in=True,
+                    tool_called=None,
+                )
+                await safe_send_json({"type": "audit_update", "log": barge_log})
+            except (asyncpg.PostgresError, RuntimeError) as exc:
+                logger.warning("flush SYSTEM barge audit DB error: %s", type(exc).__name__)
 
     async def upstream() -> None:
-        nonlocal muted, last_user_speech_ts, pending_client_ttfa_ms, pending_barge_in_flush_ms
+        nonlocal muted, last_user_speech_ts
         while True:
             message = await websocket.receive()
             msg_type = message.get("type")
@@ -517,6 +824,9 @@ async def call_websocket(websocket: WebSocket, session_id: str) -> None:
                     control = json.loads(raw_text)
                 except json.JSONDecodeError:
                     continue
+                if not isinstance(control, dict):
+                    continue
+
                 ctrl_type = control.get("type")
                 if ctrl_type == "mute":
                     muted = bool(control.get("muted", False))
@@ -524,28 +834,48 @@ async def call_websocket(websocket: WebSocket, session_id: str) -> None:
                     await handle_dtmf_pin(control.get("pin"))
                 elif ctrl_type == "dtmf_cancel":
                     await handle_dtmf_cancel()
+                elif ctrl_type == "callback_confirm":
+                    await handle_callback_confirm(control)
                 elif ctrl_type == "client_metrics":
+                    req_turn_id = _to_optional_int(control.get("turn_id"))
+                    if req_turn_id is None:
+                        continue
                     c_ttfa = _to_optional_int(control.get("client_ttfa_ms"))
                     b_flush = _to_optional_int(control.get("barge_in_flush_ms"))
-                    if agent_speaking or agent_transcript_buf:
+                    if c_ttfa is None and b_flush is None:
+                        continue
+
+                    if req_turn_id in (active_agent_turn_id, flushing_agent_turn_id):
+                        bucket = pending_client_metrics.setdefault(req_turn_id, {})
                         if c_ttfa is not None:
-                            pending_client_ttfa_ms = c_ttfa
+                            bucket["client_ttfa_ms"] = c_ttfa
                         if b_flush is not None:
-                            pending_barge_in_flush_ms = b_flush
+                            bucket["barge_in_flush_ms"] = b_flush
                     else:
-                        updated_log = await repo.attach_client_metrics(
-                            session_id=session_id,
-                            client_ttfa_ms=c_ttfa,
-                            barge_in_flush_ms=b_flush,
-                        )
-                        if updated_log is not None:
-                            await safe_send_json({"type": "audit_update", "log": updated_log})
+                        try:
+                            updated_log = await repo.attach_client_metrics(
+                                session_id=session_id,
+                                client_ttfa_ms=c_ttfa,
+                                barge_in_flush_ms=b_flush,
+                                turn_id=req_turn_id,
+                            )
+                            if updated_log is not None:
+                                await safe_send_json({"type": "audit_update", "log": updated_log})
+                            elif req_turn_id > 0:
+                                bucket = pending_client_metrics.setdefault(req_turn_id, {})
+                                if c_ttfa is not None:
+                                    bucket["client_ttfa_ms"] = c_ttfa
+                                if b_flush is not None:
+                                    bucket["barge_in_flush_ms"] = b_flush
+                        except (asyncpg.PostgresError, RuntimeError) as exc:
+                            logger.warning("attach_client_metrics DB error: %s", type(exc).__name__)
                 elif ctrl_type == "end_call":
                     await safe_send_json({"type": "status", "state": "ended"})
                     break
 
     async def downstream() -> None:
-        nonlocal agent_speaking, last_user_speech_ts, ttfa_recorded, current_turn_ttfa_ms
+        nonlocal agent_speaking, last_user_speech_ts, ttfa_recorded
+        nonlocal current_turn_ttfa_ms, current_turn_id, active_agent_turn_id
 
         async for event in runner.run_live(
             user_id=user_id,
@@ -590,6 +920,8 @@ async def call_websocket(websocket: WebSocket, session_id: str) -> None:
                             audio_bytes = inline_data.data
                             if audio_bytes:
                                 if not ttfa_recorded:
+                                    current_turn_id += 1
+                                    active_agent_turn_id = current_turn_id
                                     if last_user_speech_ts is not None:
                                         current_turn_ttfa_ms = max(
                                             0,
@@ -600,21 +932,42 @@ async def call_websocket(websocket: WebSocket, session_id: str) -> None:
                                     ttfa_recorded = True
                                     agent_speaking = True
                                     await safe_send_json(
-                                        {"type": "metrics", "ttfa_ms": current_turn_ttfa_ms}
+                                        {"type": "turn_start", "turn_id": current_turn_id}
+                                    )
+                                    await safe_send_json(
+                                        {
+                                            "type": "metrics",
+                                            "turn_id": current_turn_id,
+                                            "ttfa_ms": current_turn_ttfa_ms,
+                                        }
                                     )
                                     await safe_send_json({"type": "status", "state": "speaking"})
                                 await websocket.send_bytes(audio_bytes)
 
             if getattr(event, "interrupted", False):
                 agent_speaking = False
-                await safe_send_json({"type": "interrupted"})
+                interrupted_turn_id = active_agent_turn_id
+                await safe_send_json(
+                    {"type": "interrupted", "turn_id": interrupted_turn_id}
+                )
                 await safe_send_json({"type": "status", "state": "interrupted"})
-                await flush_turn_buffers(is_barge_in=True, ttfa_ms=current_turn_ttfa_ms)
+                await flush_turn_buffers(
+                    is_barge_in=True,
+                    ttfa_ms=current_turn_ttfa_ms,
+                    turn_id=interrupted_turn_id,
+                )
+                active_agent_turn_id = None
                 ttfa_recorded = False
                 current_turn_ttfa_ms = None
             elif getattr(event, "turn_complete", False):
                 agent_speaking = False
-                await flush_turn_buffers(is_barge_in=False, ttfa_ms=current_turn_ttfa_ms)
+                completed_turn_id = active_agent_turn_id
+                await flush_turn_buffers(
+                    is_barge_in=False,
+                    ttfa_ms=current_turn_ttfa_ms,
+                    turn_id=completed_turn_id,
+                )
+                active_agent_turn_id = None
                 ttfa_recorded = False
                 current_turn_ttfa_ms = None
                 await safe_send_json({"type": "status", "state": "listening"})
@@ -641,13 +994,40 @@ async def call_websocket(websocket: WebSocket, session_id: str) -> None:
     except WebSocketDisconnect:
         pass
     finally:
+        entry["state"] = "closed"
+        entry["closed_at"] = time.time()
         for task in (upstream_task, downstream_task):
             if not task.done():
                 task.cancel()
         await asyncio.gather(upstream_task, downstream_task, return_exceptions=True)
         live_request_queue.close()
+
+        if user_transcript_buf or agent_transcript_buf:
+            try:
+                await flush_turn_buffers(
+                    is_barge_in=False,
+                    ttfa_ms=current_turn_ttfa_ms,
+                    turn_id=active_agent_turn_id,
+                )
+            except Exception as exc:
+                logger.warning("Disconnect buffer flush error: %s", type(exc).__name__)
+
+        clear_pending_callback(session_id)
         clear_session_auth_state(session_id)
-        await repo.finalize_session(session_id)
+        try:
+            await session_service.delete_session(
+                app_name=APP_NAME,
+                user_id=user_id,
+                session_id=session_id,
+            )
+        except Exception as exc:
+            logger.warning("ADK delete_session cleanup warning: %s", type(exc).__name__)
+
+        try:
+            await repo.finalize_session(session_id)
+        except (asyncpg.PostgresError, RuntimeError) as exc:
+            logger.warning("finalize_session DB error: %s", type(exc).__name__)
+
         await safe_send_json({"type": "status", "state": "ended"})
 
 

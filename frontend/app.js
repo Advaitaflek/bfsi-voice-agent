@@ -21,6 +21,14 @@ const els = {
   dtmfFeedback: document.getElementById("dtmf-feedback"),
   dtmfGrid: document.getElementById("dtmf-grid"),
   btnDtmfCancel: document.getElementById("btn-dtmf-cancel"),
+  hitlCard: document.getElementById("hitl-confirm-card"),
+  hitlVerificationBadge: document.getElementById("hitl-verification-badge"),
+  hitlTimer: document.getElementById("hitl-timer"),
+  hitlTopic: document.getElementById("hitl-topic"),
+  hitlSlot: document.getElementById("hitl-slot"),
+  hitlFeedback: document.getElementById("hitl-feedback"),
+  btnHitlConfirm: document.getElementById("btn-hitl-confirm"),
+  btnHitlCancel: document.getElementById("btn-hitl-cancel"),
   pinDots: [
     document.getElementById("pin-dot-0"),
     document.getElementById("pin-dot-1"),
@@ -49,6 +57,7 @@ const DTMF_FREQS = {
 
 let ws = null;
 let sessionId = null;
+let sessionToken = null;
 let isMuted = false;
 let isCleaningUp = false;
 let captureCtx = null;
@@ -60,10 +69,15 @@ let silentGain = null;
 let nextPlayTime = 0;
 let interruptFlashTimer = null;
 let lastUserSpeechEndMs = null;
+let pendingBargeInSpeechEndMs = null;
+let userSpeakingDuringAgent = false;
+let currentTurnId = null;
 let clientTtfaRecorded = false;
 let agentCurrentlySpeaking = false;
 let currentPin = "";
 let pinSubmitInFlight = false;
+let pendingConfirmationId = null;
+let hitlCountdownInterval = null;
 const activeSources = new Set();
 
 function setStatus(state) {
@@ -189,16 +203,22 @@ function handlePinResult(msg) {
     return;
   }
 
-  if (status === "INVALID_PIN") {
+  if (status === "INVALID_PIN" || status === "RATE_LIMITED" || status === "SERVICE_UNAVAILABLE") {
     currentPin = "";
     renderPinDots();
     setKeypadKeysDisabled(false);
-    const rem = msg.attempts_remaining;
-    if (rem !== null && rem !== undefined) {
-      els.dtmfAttempts.textContent = `${rem} attempt${rem === 1 ? "" : "s"} left`;
-      els.dtmfFeedback.textContent = `Incorrect PIN. ${rem} attempt${rem === 1 ? "" : "s"} remaining.`;
+    if (status === "RATE_LIMITED") {
+      els.dtmfFeedback.textContent = "Too many attempts. Wait a moment before retrying.";
+    } else if (status === "SERVICE_UNAVAILABLE") {
+      els.dtmfFeedback.textContent = "Verification service temporarily unavailable.";
     } else {
-      els.dtmfFeedback.textContent = "Invalid PIN. Please try again.";
+      const rem = msg.attempts_remaining;
+      if (rem !== null && rem !== undefined) {
+        els.dtmfAttempts.textContent = `${rem} attempt${rem === 1 ? "" : "s"} left`;
+        els.dtmfFeedback.textContent = `Incorrect PIN. ${rem} attempt${rem === 1 ? "" : "s"} remaining.`;
+      } else {
+        els.dtmfFeedback.textContent = "Invalid PIN. Please try again.";
+      }
     }
     els.dtmfFeedback.className = "dtmf-feedback feedback-warn";
     els.dtmfKeypad.classList.remove("shake");
@@ -224,7 +244,12 @@ function handlePinResult(msg) {
 }
 
 function sendClientMetrics(payload) {
-  if (ws && ws.readyState === WebSocket.OPEN) {
+  if (
+    ws &&
+    ws.readyState === WebSocket.OPEN &&
+    payload.turn_id !== null &&
+    payload.turn_id !== undefined
+  ) {
     ws.send(JSON.stringify({ type: "client_metrics", ...payload }));
   }
 }
@@ -274,9 +299,9 @@ function schedulePlayback(arrayBuffer) {
   if (!clientTtfaRecorded) {
     clientTtfaRecorded = true;
     agentCurrentlySpeaking = true;
-    if (lastUserSpeechEndMs !== null) {
+    if (lastUserSpeechEndMs !== null && currentTurnId !== null) {
       const clientTtfaMs = Math.max(0, Math.round(performance.now() - lastUserSpeechEndMs));
-      sendClientMetrics({ client_ttfa_ms: clientTtfaMs });
+      sendClientMetrics({ turn_id: currentTurnId, client_ttfa_ms: clientTtfaMs });
     }
   }
 
@@ -298,6 +323,7 @@ async function cleanupAudio() {
   }
 
   closePinKeypad();
+  closeHitlCard();
   flushPlayback();
 
   if (workletNode) {
@@ -339,6 +365,9 @@ async function cleanupAudio() {
   }
 
   lastUserSpeechEndMs = null;
+  pendingBargeInSpeechEndMs = null;
+  userSpeakingDuringAgent = false;
+  currentTurnId = null;
   clientTtfaRecorded = false;
   agentCurrentlySpeaking = false;
   setControlsActive(false);
@@ -482,12 +511,27 @@ function renderCallbacks(callbacks) {
     idSpan.className = "callback-id";
     idSpan.textContent = `CB-${cb.callback_id}`;
 
+    const rightGroup = document.createElement("div");
+    rightGroup.style.display = "flex";
+    rightGroup.style.alignItems = "center";
+    rightGroup.style.gap = "8px";
+
+    const cbStatus = (cb.status || "SCHEDULED").toUpperCase();
+    const statusPill = document.createElement("span");
+    statusPill.className = `cb-status-pill ${
+      cbStatus === "CANCELLED" ? "cb-status-cancelled" : "cb-status-scheduled"
+    }`;
+    statusPill.textContent = cbStatus;
+
     const slotSpan = document.createElement("span");
     slotSpan.className = "callback-slot";
     slotSpan.textContent = cb.preferred_slot || "";
 
+    rightGroup.appendChild(statusPill);
+    rightGroup.appendChild(slotSpan);
+
     top.appendChild(idSpan);
-    top.appendChild(slotSpan);
+    top.appendChild(rightGroup);
 
     const topicEl = document.createElement("div");
     topicEl.className = "callback-topic";
@@ -525,11 +569,13 @@ async function refreshSummary() {
 }
 
 async function refreshSessionAudit(targetSessionId) {
-  if (!targetSessionId) {
+  if (!targetSessionId || !sessionToken) {
     return;
   }
   try {
-    const resp = await fetch(`/api/audit/${encodeURIComponent(targetSessionId)}`);
+    const resp = await fetch(`/api/audit/${encodeURIComponent(targetSessionId)}`, {
+      headers: { "X-Session-Token": sessionToken },
+    });
     if (!resp.ok) {
       return;
     }
@@ -542,23 +588,35 @@ async function refreshSessionAudit(targetSessionId) {
 
 async function startCall() {
   els.btnStart.disabled = true;
-  sessionId = `sess_${Date.now()}`;
-  els.sessionIdLabel.textContent = sessionId;
   updateTtfaBadge(null);
   hideAuthShield();
   closePinKeypad();
+  closeHitlCard();
   isMuted = false;
   lastUserSpeechEndMs = null;
+  pendingBargeInSpeechEndMs = null;
+  userSpeakingDuringAgent = false;
+  currentTurnId = null;
   clientTtfaRecorded = false;
   agentCurrentlySpeaking = false;
 
   els.auditStream.innerHTML = "";
   const waiting = document.createElement("div");
   waiting.className = "empty-state";
-  waiting.textContent = "Call connected. Speak in English, Hindi, or Hinglish...";
+  waiting.textContent = "Connecting session...";
   els.auditStream.appendChild(waiting);
 
   try {
+    const sessResp = await fetch("/api/session", { method: "POST" });
+    if (!sessResp.ok) {
+      throw new Error(`Session allocation failed (${sessResp.status})`);
+    }
+    const sessData = await sessResp.json();
+    sessionId = sessData.session_id;
+    sessionToken = sessData.session_token;
+    els.sessionIdLabel.textContent = sessionId;
+    waiting.textContent = "Call connected. Speak in English, Hindi, or Hinglish...";
+
     playbackCtx = new AudioContext({ sampleRate: 24000 });
     await playbackCtx.resume();
     nextPlayTime = playbackCtx.currentTime;
@@ -584,7 +642,9 @@ async function startCall() {
     silentGain.connect(captureCtx.destination);
 
     const wsProto = location.protocol === "https:" ? "wss:" : "ws:";
-    ws = new WebSocket(`${wsProto}//${location.host}/ws/call/${sessionId}`);
+    ws = new WebSocket(
+      `${wsProto}//${location.host}/ws/call/${encodeURIComponent(sessionId)}?token=${encodeURIComponent(sessionToken)}`
+    );
     ws.binaryType = "arraybuffer";
 
     workletNode.port.onmessage = (event) => {
@@ -592,9 +652,20 @@ async function startCall() {
       const pcm = payload instanceof ArrayBuffer ? payload : payload.pcm;
       const rms = payload instanceof ArrayBuffer ? 0 : payload.rms;
 
-      if (!isMuted && !agentCurrentlySpeaking && rms > SPEECH_RMS_THRESHOLD) {
-        lastUserSpeechEndMs = performance.now();
+      if (!isMuted && rms > SPEECH_RMS_THRESHOLD) {
+        if (!agentCurrentlySpeaking) {
+          lastUserSpeechEndMs = performance.now();
+          userSpeakingDuringAgent = false;
+          pendingBargeInSpeechEndMs = null;
+        } else {
+          userSpeakingDuringAgent = true;
+          pendingBargeInSpeechEndMs = performance.now();
+        }
+      } else if (!isMuted && agentCurrentlySpeaking && userSpeakingDuringAgent) {
+        userSpeakingDuringAgent = false;
+        pendingBargeInSpeechEndMs = performance.now();
       }
+
       if (!isMuted && ws && ws.readyState === WebSocket.OPEN && pcm) {
         ws.send(pcm);
       }
@@ -622,19 +693,33 @@ async function startCall() {
         return;
       }
 
-      if (msg.type === "status") {
+      if (msg.type === "turn_start") {
+        currentTurnId = msg.turn_id ?? null;
+      } else if (msg.type === "status") {
         if (msg.state === "listening") {
           agentCurrentlySpeaking = false;
           clientTtfaRecorded = false;
+          userSpeakingDuringAgent = false;
         }
         setStatus(msg.state || "listening");
       } else if (msg.type === "interrupted") {
         const flushStart = performance.now();
         flushPlayback();
         const flushMs = Math.max(0, Math.round(performance.now() - flushStart));
+        const interruptedTurnId = msg.turn_id ?? currentTurnId;
+
+        if (pendingBargeInSpeechEndMs !== null) {
+          lastUserSpeechEndMs = pendingBargeInSpeechEndMs;
+          pendingBargeInSpeechEndMs = null;
+        }
+        userSpeakingDuringAgent = false;
         agentCurrentlySpeaking = false;
         clientTtfaRecorded = false;
-        sendClientMetrics({ barge_in_flush_ms: flushMs });
+        currentTurnId = null;
+
+        if (interruptedTurnId !== null && interruptedTurnId !== undefined) {
+          sendClientMetrics({ turn_id: interruptedTurnId, barge_in_flush_ms: flushMs });
+        }
         setStatus("interrupted");
         if (interruptFlashTimer) {
           clearTimeout(interruptFlashTimer);
@@ -650,6 +735,10 @@ async function startCall() {
         openPinKeypad(msg);
       } else if (msg.type === "pin_result") {
         handlePinResult(msg);
+      } else if (msg.type === "confirm_callback") {
+        openHitlCard(msg);
+      } else if (msg.type === "callback_confirm_result") {
+        await handleHitlResult(msg);
       } else if (msg.type === "audit_update" && msg.log) {
         appendAuditLog(msg.log);
         await Promise.all([refreshSummary(), refreshSessionAudit(sessionId)]);
@@ -756,6 +845,91 @@ els.btnDtmfCancel.addEventListener("click", () => {
   }
 });
 
+function closeHitlCard() {
+  if (hitlCountdownInterval) {
+    clearInterval(hitlCountdownInterval);
+    hitlCountdownInterval = null;
+  }
+  pendingConfirmationId = null;
+  if (els.hitlCard) {
+    els.hitlCard.hidden = true;
+  }
+  if (els.btnHitlConfirm) {
+    els.btnHitlConfirm.disabled = false;
+  }
+  if (els.btnHitlCancel) {
+    els.btnHitlCancel.disabled = false;
+  }
+}
+
+function openHitlCard(msg) {
+  closeHitlCard();
+  if (!els.hitlCard) {
+    return;
+  }
+  pendingConfirmationId = msg.confirmation_id || null;
+  const verState = (msg.verification_state || "UNVERIFIED").toUpperCase();
+  els.hitlVerificationBadge.textContent = verState;
+  els.hitlVerificationBadge.className = `hitl-sub ${
+    verState === "VERIFIED" ? "hitl-badge-verified" : "hitl-badge-unverified"
+  }`;
+  els.hitlTopic.textContent = msg.topic || "--";
+  els.hitlSlot.textContent = msg.preferred_slot || "--";
+  els.hitlFeedback.textContent = "Review the read-back details and tap Confirm to save.";
+
+  let remaining = Number(msg.expires_in_sec ?? 120);
+  if (!Number.isFinite(remaining) || remaining <= 0) {
+    remaining = 120;
+  }
+  els.hitlTimer.textContent = `${remaining}s`;
+  els.hitlCard.hidden = false;
+
+  hitlCountdownInterval = setInterval(() => {
+    remaining -= 1;
+    if (remaining <= 0) {
+      closeHitlCard();
+      return;
+    }
+    els.hitlTimer.textContent = `${remaining}s`;
+  }, 1000);
+}
+
+function sendHitlDecision(decision) {
+  if (!pendingConfirmationId || !ws || ws.readyState !== WebSocket.OPEN) {
+    return;
+  }
+  const confId = pendingConfirmationId;
+  if (hitlCountdownInterval) {
+    clearInterval(hitlCountdownInterval);
+    hitlCountdownInterval = null;
+  }
+  els.btnHitlConfirm.disabled = true;
+  els.btnHitlCancel.disabled = true;
+  els.hitlFeedback.textContent =
+    decision === "confirm" ? "Saving callback..." : "Cancelling callback...";
+  ws.send(
+    JSON.stringify({
+      type: "callback_confirm",
+      confirmation_id: confId,
+      decision,
+    })
+  );
+}
+
+async function handleHitlResult(msg) {
+  closeHitlCard();
+  if (msg.status === "BOOKED" || msg.status === "CANCELLED" || msg.status === "EXPIRED") {
+    await Promise.all([refreshSummary(), refreshSessionAudit(sessionId)]);
+  }
+}
+
+if (els.btnHitlConfirm) {
+  els.btnHitlConfirm.addEventListener("click", () => sendHitlDecision("confirm"));
+}
+if (els.btnHitlCancel) {
+  els.btnHitlCancel.addEventListener("click", () => sendHitlDecision("cancel"));
+}
+
 els.btnStart.addEventListener("click", startCall);
 els.btnMute.addEventListener("click", toggleMute);
 els.btnEnd.addEventListener("click", endCall);
@@ -763,5 +937,6 @@ els.btnEnd.addEventListener("click", endCall);
 window.addEventListener("DOMContentLoaded", async () => {
   setStatus("idle");
   setControlsActive(false);
-  await Promise.all([refreshSummary(), refreshSessionAudit("bootstrap")]);
+  renderCallbacks([]);
+  await refreshSummary();
 });

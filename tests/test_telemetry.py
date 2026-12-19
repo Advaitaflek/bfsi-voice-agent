@@ -8,9 +8,11 @@ import uuid
 import pytest
 import pytest_asyncio
 
+from agent.hitl import clear_pending_callback
 from agent.tools import (
     book_rm_callback,
     calculate_sip_or_loan_plan,
+    cancel_rm_callback,
     verify_customer_kyc,
 )
 from db.repository import repo
@@ -52,21 +54,24 @@ async def test_tools_include_tool_latency_ms(db_connection) -> None:
     assert isinstance(calc_res["tool_latency_ms"], int)
     assert calc_res["tool_latency_ms"] >= 0
 
-    cb_res = await book_rm_callback(
-        customer_id=1,
-        topic="Telemetry latency check",
-        preferred_slot="Tomorrow 4:00 PM",
-        notes="Clean callback note",
-        tool_context=ctx,
-    )
-    assert isinstance(cb_res["tool_latency_ms"], int)
-    assert cb_res["tool_latency_ms"] >= 0
-
-    pool = db_connection._require_pool()
-    async with pool.acquire() as conn:
-        await conn.execute(
-            "DELETE FROM callbacks WHERE callback_id = $1", cb_res["callback_id"]
+    try:
+        cb_res = await book_rm_callback(
+            customer_id=1,
+            topic="Telemetry latency check",
+            preferred_slot="Tomorrow 4:00 PM",
+            notes="Clean callback note",
+            tool_context=ctx,
         )
+        assert cb_res["status"] == "CONFIRMATION_REQUIRED"
+        assert isinstance(cb_res["tool_latency_ms"], int)
+        assert cb_res["tool_latency_ms"] >= 0
+
+        cancel_res = await cancel_rm_callback(99999999, ctx)
+        assert cancel_res["status"] == "NOT_FOUND"
+        assert isinstance(cancel_res["tool_latency_ms"], int)
+        assert cancel_res["tool_latency_ms"] >= 0
+    finally:
+        clear_pending_callback(ctx.session.id)
 
 
 @pytest.mark.asyncio
@@ -85,7 +90,8 @@ async def test_session_upsert_finalize_and_client_metrics(db_connection) -> None
             compliance_status="COMPLIANT",
             is_barge_in=False,
         )
-        agent_row = await db_connection.insert_audit_log(
+        # Attach client_ttfa_ms then barge_in_flush_ms incrementally on turn_id=2 AGENT row
+        await db_connection.insert_audit_log(
             session_id=session_id,
             speaker="AGENT",
             raw_redacted_text="Aapka pre-approved loan 650000 hai.",
@@ -94,10 +100,11 @@ async def test_session_upsert_finalize_and_client_metrics(db_connection) -> None
             ttfa_ms=420,
             server_ttfa_ms=420,
             tool_latency_ms=14,
+            turn_id=1,
             is_barge_in=True,
             tool_called="verify_customer_kyc,calculate_sip_or_loan_plan",
         )
-        await db_connection.insert_audit_log(
+        agent_row_2 = await db_connection.insert_audit_log(
             session_id=session_id,
             speaker="AGENT",
             raw_redacted_text="Isme pakka return milega.",
@@ -105,27 +112,47 @@ async def test_session_upsert_finalize_and_client_metrics(db_connection) -> None
             compliance_status="VIOLATION_GUARANTEED_RETURN",
             ttfa_ms=510,
             server_ttfa_ms=510,
+            turn_id=2,
             is_barge_in=False,
         )
 
-        # Attach client_ttfa_ms then barge_in_flush_ms incrementally on latest row
+        # Attach client_ttfa_ms then barge_in_flush_ms incrementally on turn_id=2
         updated_1 = await db_connection.attach_client_metrics(
-            session_id=session_id, client_ttfa_ms=610
+            session_id=session_id, client_ttfa_ms=610, turn_id=2
         )
         assert updated_1 is not None
+        assert updated_1["log_id"] == agent_row_2["log_id"]
         assert updated_1["client_ttfa_ms"] == 610
         assert updated_1["barge_in_flush_ms"] is None
 
         updated_2 = await db_connection.attach_client_metrics(
-            session_id=session_id, barge_in_flush_ms=28
+            session_id=session_id, barge_in_flush_ms=28, turn_id=2
         )
         assert updated_2 is not None
         assert updated_2["client_ttfa_ms"] == 610
         assert updated_2["barge_in_flush_ms"] == 28
 
-        # Verify earlier agent row retained server_ttfa_ms & tool_latency_ms
-        assert agent_row["server_ttfa_ms"] == 420
-        assert agent_row["tool_latency_ms"] == 14
+        # Late metrics for turn_id=1 update turn 1 without overwriting turn 2 or USER rows
+        updated_t1 = await db_connection.attach_client_metrics(
+            session_id=session_id, client_ttfa_ms=455, turn_id=1
+        )
+        assert updated_t1 is not None
+        assert updated_t1["turn_id"] == 1
+        assert updated_t1["client_ttfa_ms"] == 455
+
+        # Missing turn_id must return None without touching any row
+        assert (
+            await db_connection.attach_client_metrics(
+                session_id=session_id, client_ttfa_ms=999, turn_id=None
+            )
+            is None
+        )
+
+        audit = await db_connection.get_session_audit(session_id)
+        user_rows = [r for r in audit["logs"] if r["speaker"] == "USER"]
+        assert all(r["client_ttfa_ms"] is None for r in user_rows)
+        t2_rows = [r for r in audit["logs"] if r["turn_id"] == 2]
+        assert t2_rows[0]["client_ttfa_ms"] == 610
 
         rollup = await db_connection.finalize_session(session_id)
         assert rollup is not None

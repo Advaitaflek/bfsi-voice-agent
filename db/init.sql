@@ -14,10 +14,13 @@ CREATE TABLE IF NOT EXISTS customers (
 
 CREATE TABLE IF NOT EXISTS callbacks (
     callback_id SERIAL PRIMARY KEY,
+    session_id VARCHAR(64),
     customer_id INT REFERENCES customers(customer_id) ON DELETE SET NULL,
     topic VARCHAR(120) NOT NULL,
     preferred_slot VARCHAR(60) NOT NULL,
     redacted_notes TEXT NOT NULL,
+    status VARCHAR(20) NOT NULL DEFAULT 'SCHEDULED' CHECK (status IN ('SCHEDULED', 'CANCELLED')),
+    cancelled_at TIMESTAMPTZ,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
@@ -46,12 +49,15 @@ CREATE TABLE IF NOT EXISTS call_audit_logs (
     client_ttfa_ms INT,
     tool_latency_ms INT,
     barge_in_flush_ms INT,
+    turn_id INT,
     is_barge_in BOOLEAN NOT NULL DEFAULT FALSE,
     tool_called VARCHAR(64),
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
 CREATE INDEX IF NOT EXISTS idx_audit_session_id ON call_audit_logs(session_id, log_id);
+CREATE INDEX IF NOT EXISTS idx_audit_turn_id ON call_audit_logs(session_id, turn_id, log_id);
+CREATE INDEX IF NOT EXISTS idx_callbacks_session_id ON callbacks(session_id, callback_id);
 
 INSERT INTO customers (full_name, phone, pan_last4, kyc_status, credit_score, existing_sip_inr, preapproved_loan_inr)
 VALUES
